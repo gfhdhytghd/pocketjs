@@ -356,6 +356,7 @@ export const PROP = {
   bevelWidth: 81, //      f32 px per ring (default 1)
   gradVia: 82, //         color u32 ABGR (optional middle gradient stop)
   gradViaPos: 83, //      f32 0..1; NAN = no middle stop
+  cornerCurve: 84, //     int: 0 circular (default), 1 continuous quartic; not inherited
 
   // -- text (96..127) --------------------------------------------------------
   textColor: 96, //     color u32 ABGR
@@ -514,7 +515,7 @@ export const PROP_VALUE_KIND: Record<PropName, number> = {
   bevelOuterLight: VALUE_KIND.color, bevelOuterDark: VALUE_KIND.color,
   bevelInnerLight: VALUE_KIND.color, bevelInnerDark: VALUE_KIND.color,
   bevelWidth: VALUE_KIND.f32,
-  gradVia: VALUE_KIND.color, gradViaPos: VALUE_KIND.f32,
+  gradVia: VALUE_KIND.color, gradViaPos: VALUE_KIND.f32, cornerCurve: VALUE_KIND.int,
   textColor: VALUE_KIND.color, fontSlot: VALUE_KIND.int,
   textAlign: VALUE_KIND.int, lineHeight: VALUE_KIND.f32, tracking: VALUE_KIND.f32,
   translateX: VALUE_KIND.f32, translateY: VALUE_KIND.f32,
@@ -1435,6 +1436,9 @@ export const FONT_FLAG_BOLD = 1 << 0;
 //                           clamped to half the box dimensions. Coverage is the
 //                           intersection of every rectangular and rounded entry
 //                           on the shared stack; SCISSOR_POP restores either.
+//   CURVED_CLIP (6 words): op 15, xy, wh, radiusX, radiusY, curve (0 or 1).
+//                           Same stack and bounds as ROUNDED_CLIP; curve 1 uses
+//                           u^4 + v^4 <= 1. Requires explicit host opt-in.
 //   TRI         (7 words):  op, xy0, xy1, xy2, color0, color1, color2 — one
 //                           CPU-clipped screen-space triangle (gouraud when the
 //                           corner colors differ, flat otherwise). The core
@@ -1504,6 +1508,7 @@ export const DRAW_OP = {
   glyphRunXform: 12,
   glyphRunF32: 13,
   texQuadF32: 14,
+  curvedClip: 15,
 } as const;
 
 // ---------------------------------------------------------------------------
