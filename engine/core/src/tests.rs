@@ -5400,7 +5400,7 @@ fn continuous_corners_mask_cache_is_bounded_and_separates_curves() {
     let continuous_count = ui.discs.entries_len_for_test();
     assert_eq!(
         continuous_count, 0,
-        "continuous spans do not allocate shape-specific masks"
+        "continuous AA uses the separate bounded mask cache"
     );
     ui.set_prop(n, spec::prop::CORNER_CURVE, 0.0);
     let _ = ui.draw();
@@ -5467,4 +5467,80 @@ fn continuous_corners_nonuniform_scale_and_nested_offscreen_clips() {
     assert_ne!(ui.hit_test(0.5, 0.5), leaf);
     assert_eq!(ui.hit_test(20.0, 22.0), leaf);
     assert!(continuous_pixel(&mut ui, 20, 22) > 200);
+}
+
+#[test]
+fn continuous_flat_fill_matches_native_density_two_antialiasing() {
+    let mut ui = Ui::new_with_raster_density(2);
+    ui.set_viewport(132.0, 44.0);
+    ui.set_continuous_corners_supported(true);
+    let n = ui.create_node(spec::NodeType::View as u8);
+    for (p, v) in [
+        (spec::prop::WIDTH, 132.0),
+        (spec::prop::HEIGHT, 44.0),
+        (spec::prop::RADIUS, 22.0),
+        (spec::prop::CORNER_CURVE, 1.0),
+        (spec::prop::BG_COLOR, 0xffffffffu32 as f64),
+    ] {
+        ui.set_prop(n, p, v);
+    }
+    ui.insert_before(spec::ROOT_ID, n, 0);
+    ui.tick();
+    let words = ui.draw().words.clone();
+    let mut pixels = vec![0; 264 * 88 * 4];
+    crate::raster::render_scaled(&ui, &words, &mut pixels, 2);
+    let reference = include_bytes!("continuous_aa_reference.bin");
+    let mut max_error = 0i16;
+    for (i, &alpha) in reference.iter().enumerate() {
+        max_error = max_error.max((pixels[i * 4] as i16 - alpha as i16).abs());
+    }
+    assert!(
+        max_error <= 32,
+        "physical-pixel AA deviation from native cubic fill: {max_error}/255"
+    );
+    assert!(ui.discs.mask_entries_for_test() > 0);
+}
+
+#[test]
+fn continuous_mask_lru_keeps_current_frame_resources_valid_and_memory_bounded() {
+    let mut ui = Ui::new();
+    ui.set_viewport(240.0, 240.0);
+    ui.set_continuous_corners_supported(true);
+    let mut nodes = Vec::new();
+    for i in 0..12 {
+        let n = ui.create_node(spec::NodeType::View as u8);
+        for (p, v) in [
+            (spec::prop::POS_TYPE, spec::PosType::Absolute as u8 as f64),
+            (spec::prop::INSET_L, 0.0),
+            (spec::prop::INSET_T, (i * 18) as f64),
+            (spec::prop::WIDTH, (100 + i * 2) as f64),
+            (spec::prop::HEIGHT, (12 + i % 3) as f64),
+            (spec::prop::RADIUS, 6.0),
+            (spec::prop::CORNER_CURVE, 1.0),
+            (spec::prop::BG_COLOR, 0xff00ff00u32 as f64),
+        ] {
+            ui.set_prop(n, p, v);
+        }
+        ui.insert_before(spec::ROOT_ID, n, 0);
+        nodes.push(n);
+    }
+    for frame in 0..30 {
+        for (i, &n) in nodes.iter().enumerate() {
+            ui.set_prop(n, spec::prop::WIDTH, (100 + i * 2 + frame % 7) as f64);
+        }
+        ui.tick();
+        let words = ui.draw().words.clone();
+        validate_drawlist(&words);
+        let mut pixels = vec![0; 240 * 240 * 4];
+        crate::raster::render(&ui, &words, &mut pixels);
+        for i in 0..12 {
+            assert_eq!(
+                pixels[((i * 18 + 6) * 240 + 40) * 4 + 1],
+                255,
+                "frame {frame}, shape {i} lost a live mask"
+            );
+        }
+        assert!(ui.discs.mask_entries_for_test() <= 8);
+        assert!(ui.textures.iter().filter(|s| s.tex.is_some()).count() <= 8);
+    }
 }

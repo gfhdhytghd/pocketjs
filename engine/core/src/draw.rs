@@ -493,20 +493,31 @@ fn fill_color_at(
 /// render as four O(1) corner TEX_QUADs + three RECTs instead of per-row
 /// coverage spans (the spans measured ~7 ms/frame of CPU on real PSP
 /// hardware for rounded-heavy screens).
+struct ShapeMask {
+    key: (u32,u32,u32,u32),
+    handle: i32,
+    last_used: u64,
+}
+
 pub struct DiscCache {
     /// (logical radius px, generation-tagged texture handle). Handles re-validate
     /// through `tex_resolve` on every use: `free_texture` is allowed to free
     /// a disc slot (JS misuse), which simply goes stale here and re-bakes.
     entries: Vec<((u32, u32, u32), i32)>,
+    masks: Vec<ShapeMask>,
 }
 
 impl DiscCache {
     #[cfg(test)]
     pub(crate) fn entries_len_for_test(&self) -> usize { self.entries.len() }
 
+    #[cfg(test)]
+    pub(crate) fn mask_entries_for_test(&self) -> usize { self.masks.len() }
+
     pub const fn new() -> DiscCache {
         DiscCache {
             entries: Vec::new(),
+            masks: Vec::new(),
         }
     }
 }
@@ -608,6 +619,70 @@ fn disc_texture(
     }
     cache.entries.push((key, handle));
     Some((handle as u32, dim))
+}
+
+// Density-scaled AA for small continuous flat fills. The full shape is
+// sampled once; its RGB stays white and coverage modulates any fill colour.
+// Eight entries / <=512KiB each bound CPU backing memory at 4MiB. Entries
+// used in this draw frame cannot be evicted while its DrawList is being built.
+fn continuous_mask(
+    cache: &mut DiscCache, textures: &mut Vec<crate::TexSlot>, free: &mut Vec<u32>,
+    w: u32,h: u32,r: f32,density: u32,frame: u64,
+) -> Option<(u32,u32,u32)> {
+    const MAX_MASKS: usize=8;
+    let pw=w.checked_mul(density)?;let ph=h.checked_mul(density)?;
+    if pw==0 || ph==0 || pw>spec::TEX_MAX_DIM || ph>spec::TEX_MAX_DIM {return None;}
+    let tw=pow2_at_least(pw);let th=pow2_at_least(ph);
+    if w==0 || h==0 || tw>spec::TEX_MAX_DIM || th>spec::TEX_MAX_DIM || tw*th*4>512*1024 {return None;}
+    let r=r.min(w as f32*0.5).min(h as f32*0.5);
+    let key=(w,h,r.to_bits(),density);
+    if let Some(entry)=cache.masks.iter_mut().find(|e|e.key==key) {
+        if crate::tex_resolve(textures,entry.handle).is_some() {
+            entry.last_used=frame;return Some((entry.handle as u32,tw,th));
+        }
+    }
+    cache.masks.retain(|e|crate::tex_resolve(textures,e.handle).is_some());
+    if cache.masks.len()>=MAX_MASKS {
+        let index=cache.masks.iter().enumerate().filter(|(_,e)|e.last_used!=frame)
+            .min_by_key(|(_,e)|e.last_used).map(|(i,_)|i)?;
+        let old=cache.masks.remove(index);
+        if let Some(slot)=crate::tex_resolve(textures,old.handle) {
+            let entry=&mut textures[slot as usize];entry.tex=None;
+            entry.gen=((entry.gen as u32+1)&crate::TEX_GEN_MASK) as u16;free.push(slot);
+        }
+    }
+    let len=(tw*th*4) as usize;let mut px=alloc::vec![255u8;len];
+    for n in (3..len).step_by(4) {px[n]=0;}
+    let d=density as f32;
+    for y in 0..ph {
+        let mut left=[0.0f32;4];
+        for sy in 0..4 {left[sy]=crate::corner::inset(w as f32,h as f32,r,r,(y as f32+(sy as f32+0.5)/4.0)/d);}
+        let mut min_left=w as f32;let mut max_left=0.0f32;
+        for &value in &left {min_left=min_left.min(value);max_left=max_left.max(value);}
+        let min_left=min_left*d;let max_left=max_left*d;
+        for x in 0..pw {
+            let lo=x as f32+0.125;let hi=x as f32+0.875;
+            let coverage=if lo>=max_left+0.001 && hi<=pw as f32-max_left-0.001 {16}
+            else if hi<min_left-0.001 || lo>pw as f32-min_left+0.001 {0}
+            else {
+                let mut covered=0u32;
+                for sy in 0..4 {for sx in 0..4 {
+                    let fx=(x as f32+(sx as f32+0.5)/4.0)/d;
+                    if fx>=left[sy] && fx<=w as f32-left[sy] {covered+=1;}
+                }}
+                covered
+            };
+            px[((y*tw+x)*4+3) as usize]=((coverage*255+8)/16) as u8;
+        }
+    }
+    let mut chunks=alloc::vec![0u128;len.div_ceil(16)];
+    unsafe {core::ptr::copy_nonoverlapping(px.as_ptr(),chunks.as_mut_ptr() as *mut u8,len);}
+    let handle=crate::tex_alloc(textures,free,crate::Texture {
+        data:chunks,byte_len:len,w:tw,h:th,psm:spec::psm::PSM_8888,palette:None,linear:true,revision:0,
+    });
+    if handle<0 {return None;}
+    cache.masks.push(ShapeMask {key,handle,last_used:frame});
+    Some((handle as u32,tw,th))
 }
 
 #[inline]
@@ -2610,6 +2685,23 @@ impl<'a> Walker<'a> {
         if r <= 0.5 {
             self.emit_box(dl, world, x0, y0, x1, y1, fill, clip);
             return;
+        }
+        if curve==1 && r<=32.0 && (rx-r).abs()<0.0001 {
+            if let Fill::Flat(color)=fill {
+                let qx0=roundf(sx0);let qy0=roundf(sy0);let qx1=roundf(sx1);let qy1=roundf(sy1);
+                let qw=(qx1-qx0).max(0.0) as u32;let qh=(qy1-qy0).max(0.0) as u32;
+                if qx1<=clip.x0 || qy1<=clip.y0 || qx0>=clip.x1 || qy0>=clip.y1 {return;}
+                if let Some((tex,tw,th))=continuous_mask(self.discs,self.textures,self.tex_free,qw,qh,r,self.raster_density,self.frame) {
+                    let c=Clip {x0:qx0.max(clip.x0),y0:qy0.max(clip.y0),x1:qx1.min(clip.x1),y1:qy1.min(clip.y1)};
+                    if !c.is_empty() {
+                        let d=self.raster_density as f32;
+                        dl.words.extend_from_slice(&[spec::draw_op::TEX_QUAD,tex,xy_word(c.x0,c.y0),wh_word(c.x1-c.x0,c.y1-c.y0),
+                            ((c.x0-qx0)*d/tw as f32).to_bits(),((c.y0-qy0)*d/th as f32).to_bits(),
+                            ((c.x1-qx0)*d/tw as f32).to_bits(),((c.y1-qy0)*d/th as f32).to_bits(),color]);
+                    }
+                    return;
+                }
+            }
         }
         // Flat fills: four baked-disc corner sprites + three rects — O(1)
         // ops per box instead of per-row coverage spans (the spans cost

@@ -7,3 +7,5 @@ The JSON captures public SwiftUI `Shape.path(in:)` cubic control points on macOS
 Run `python3 engine/core/tests/generate_continuous_reference.py` from PocketJS. A containing PodJS checkout can additionally pass `--cpp-header tests/cpp/continuous_corner_reference.h` to generate its matching C++ fixtures.
 
 This calibrates geometric contours for the recorded runtime. It does not promise identical antialiasing, all Apple OS versions, or mathematical curvature continuity across every cubic approximation join.
+
+`capture_continuous_aa.swift` captures a 264 x 88 native CoreGraphics alpha reference from the continuous Capsule path. The density-two flat-fill regression permits 32/255 coverage deviation from this independently rasterized reference (the runtime mask uses 4 x 4 subpixel samples). The runtime generates its own white coverage masks and keeps at most eight masks of at most 512 KiB each, excluding current-frame entries from eviction.
