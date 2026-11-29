@@ -446,7 +446,7 @@ impl Ui {
         self.rounded_clip_supported = supported;
     }
 
-    /// Enable quartic decoration and CURVED_CLIP (op 15). Only Android Vulkan
+    /// Enable continuous Bezier decoration and CURVED_CLIP (op 15). Only Android Vulkan
     /// and the CPU reference decoder currently implement this contract.
     pub fn set_continuous_corners_supported(&mut self, supported: bool) {
         self.continuous_corners_supported = supported;

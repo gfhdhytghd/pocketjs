@@ -356,7 +356,7 @@ export const PROP = {
   bevelWidth: 81, //      f32 px per ring (default 1)
   gradVia: 82, //         color u32 ABGR (optional middle gradient stop)
   gradViaPos: 83, //      f32 0..1; NAN = no middle stop
-  cornerCurve: 84, //     int: 0 circular (default), 1 continuous quartic; not inherited
+  cornerCurve: 84, //     int: 0 circular (default), 1 continuous Bezier; not inherited
 
   // -- text (96..127) --------------------------------------------------------
   textColor: 96, //     color u32 ABGR
@@ -1438,7 +1438,7 @@ export const FONT_FLAG_BOLD = 1 << 0;
 //                           on the shared stack; SCISSOR_POP restores either.
 //   CURVED_CLIP (6 words): op 15, xy, wh, radiusX, radiusY, curve (0 or 1).
 //                           Same stack and bounds as ROUNDED_CLIP; curve 1 uses
-//                           u^4 + v^4 <= 1. Requires explicit host opt-in.
+//                           a three-segment Bezier contour. Requires explicit host opt-in.
 //   TRI         (7 words):  op, xy0, xy1, xy2, color0, color1, color2 — one
 //                           CPU-clipped screen-space triangle (gouraud when the
 //                           corner colors differ, flat otherwise). The core

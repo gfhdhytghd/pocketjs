@@ -5238,13 +5238,19 @@ fn continuous_corners_fill_gradient_border_and_legacy_gating() {
         let (mut cont, n) = continuous_fixture(true, true, grad, false);
         let (mut circ, _) = continuous_fixture(false, true, grad, false);
         let (mut unsupported, _) = continuous_fixture(true, false, grad, false);
-        assert!(
-            continuous_pixel(&mut cont, 5, 5) > 200,
-            "quartic diagonal is visible"
+        assert_eq!(
+            continuous_pixel(&mut cont, 5, 5),
+            0,
+            "Capsule retains rounded ends"
         );
         assert_eq!(continuous_pixel(&mut circ, 5, 5), 0);
         assert_eq!(continuous_pixel(&mut unsupported, 5, 5), 0);
-        assert_eq!(cont.hit_test(5.5, 5.5), n);
+        assert_eq!(cont.hit_test(66.0, 22.0), n);
+        assert_ne!(
+            cont.hit_test(113.04, 0.35),
+            n,
+            "continuous transition follows reference"
+        );
         assert_ne!(cont.hit_test(0.5, 0.5), n);
         assert_eq!(
             cont.hit_test_bounds(0.5, 0.5),
@@ -5254,28 +5260,44 @@ fn continuous_corners_fill_gradient_border_and_legacy_gating() {
         assert_eq!(continuous_pixel(&mut cont, 0, 0), 0);
     }
     let (mut border, n) = continuous_fixture(true, true, false, true);
-    assert!(continuous_pixel(&mut border, 4, 4) > 0);
+    assert!(continuous_pixel(&mut border, 66, 0) > 0);
     assert_eq!(
         continuous_pixel(&mut border, 66, 22),
         0,
         "transparent centre"
     );
     assert_ne!(border.hit_test(66.0, 22.0), n);
-    assert_eq!(border.hit_test(4.5, 4.5), n);
+    assert_eq!(border.hit_test(66.0, 0.5), n);
 }
+include!("continuous_reference.rs");
 #[test]
-fn continuous_corners_quartic_boundary_and_c2_join() {
-    for i in 1..100 {
-        let y = i as f32 / 100.0;
-        let x = crate::corner::extent(y, 1);
-        assert!((x * x * x * x + y * y * y * y - 1.0).abs() < 0.00001);
+fn continuous_corners_follow_native_bezier_reference() {
+    for &(w, h, r, x, y) in CONTINUOUS_REFERENCE {
+        let error = (crate::corner::inset(w, h, r, r, y) - (w - x)).abs();
+        assert!(
+            error < 0.003,
+            "native reference {w}x{h} r{r} at {x},{y}: error {error}"
+        );
+        for (sx, sy) in [(1.0, 1.0), (0.5, 1.3), (2.0, 0.7)] {
+            assert!(crate::corner::contains_scaled(
+                w * sx,
+                h * sy,
+                r * sx,
+                r * sy,
+                (x - 0.03) * sx,
+                y * sy
+            ));
+            assert!(!crate::corner::contains_scaled(
+                w * sx,
+                h * sy,
+                r * sx,
+                r * sy,
+                (x + 0.03) * sx,
+                y * sy
+            ));
+        }
     }
-    // Near the straight-edge join, the departure is O(t^4), so curvature -> 0.
-    let a = 1.0 - crate::corner::extent(0.2, 1);
-    let b = 1.0 - crate::corner::extent(0.1, 1);
-    assert!(a / b > 15.0 && a / b < 17.0);
-    assert!(crate::corner::unit_contains(0.75, 0.75, 1));
-    assert!(!crate::corner::unit_contains(0.75, 0.75, 0));
+    assert!((crate::corner::inset(132.0, 44.0, 22.0, 22.0, 0.0) - 33.63063).abs() < 0.001);
 }
 #[test]
 fn continuous_corners_nested_clip_offscreen_and_press_scale() {
@@ -5293,9 +5315,9 @@ fn continuous_corners_nested_clip_offscreen_and_press_scale() {
     ui.insert_before(n, child, 0);
     ui.tick();
     assert_eq!(continuous_pixel(&mut ui, 0, 0), 0);
-    assert!(continuous_pixel(&mut ui, 5, 5) > 200);
+    assert!(continuous_pixel(&mut ui, 10, 10) > 200);
     assert_ne!(ui.hit_test(0.5, 0.5), child);
-    assert_eq!(ui.hit_test(5.5, 5.5), child);
+    assert_eq!(ui.hit_test(10.5, 10.5), child);
     let words = ui.draw().words.clone();
     assert!(words.contains(&spec::draw_op::CURVED_CLIP));
     let before = ui.discs.entries_len_for_test();
@@ -5323,7 +5345,11 @@ fn continuous_corners_nested_clip_offscreen_and_press_scale() {
 }
 
 #[test]
-fn continuous_corners_cpu_clip_matches_high_precision_reference_at_all_densities() {
+fn continuous_corners_cpu_clip_matches_native_reference_at_all_densities() {
+    let reference = include_bytes!("continuous_clip_reference.bin");
+    let boundary = include_bytes!("continuous_clip_boundary.bin");
+    let mut bit = 0usize;
+    let mut skipped = 0usize;
     for density in 1..=4 {
         let mut ui = Ui::new_with_raster_density(density);
         ui.set_viewport(132.0, 44.0);
@@ -5346,28 +5372,36 @@ fn continuous_corners_cpu_clip_matches_high_precision_reference_at_all_densities
         crate::raster::render_scaled(&ui, &words, &mut pixels, density);
         for y in 0..height {
             for x in 0..width {
-                let px = (x as f64 + 0.5) / density as f64;
-                let py = (y as f64 + 0.5) / density as f64;
-                let dx = ((px - 66.0).abs() - 44.0).max(0.0) / 22.0;
-                let dy = (py - 22.0).abs() / 22.0;
-                let field = dx.powi(4) + dy.powi(4);
-                if (field - 1.0).abs() > 1e-5 {
+                let near = boundary[bit / 8] & (1 << (bit % 8)) != 0;
+                if near {
+                    skipped += 1;
+                } else {
+                    let expected = reference[bit / 8] & (1 << (bit % 8)) != 0;
                     assert_eq!(
                         pixels[(y * width + x) * 4] > 0,
-                        field <= 1.0,
-                        "density={density} at {x},{y}"
+                        expected,
+                        "native mask density={density} at {x},{y}"
                     );
                 }
+                bit += 1;
             }
         }
     }
+    assert_eq!(bit, 174240);
+    assert!(
+        skipped < 200,
+        "only subpixel-near-boundary points may be excluded"
+    );
 }
 #[test]
 fn continuous_corners_mask_cache_is_bounded_and_separates_curves() {
     let (mut ui, n) = continuous_fixture(true, true, false, false);
     let _ = ui.draw();
     let continuous_count = ui.discs.entries_len_for_test();
-    assert!(continuous_count > 0);
+    assert_eq!(
+        continuous_count, 0,
+        "continuous spans do not allocate shape-specific masks"
+    );
     ui.set_prop(n, spec::prop::CORNER_CURVE, 0.0);
     let _ = ui.draw();
     assert_eq!(ui.discs.entries_len_for_test(), continuous_count + 1);
@@ -5398,8 +5432,8 @@ fn continuous_corners_nonuniform_scale_and_nested_offscreen_clips() {
     ui.set_prop(n, spec::prop::SCALE_Y, 1.0);
     ui.set_prop(n, spec::prop::ORIGIN_X, -0.5);
     ui.set_prop(n, spec::prop::ORIGIN_Y, -0.5);
-    // Scaled corner radii are 11x22, so this is inside the quartic corner.
-    assert!(continuous_pixel(&mut ui, 3, 5) > 150);
+    // Scaled corner radii are 11x22, and the continuous contour follows the same affine.
+    assert!(continuous_pixel(&mut ui, 25, 22) > 150);
     assert_eq!(continuous_pixel(&mut ui, 0, 0), 0);
     ui.set_prop(n, spec::prop::OVERFLOW, spec::Overflow::Hidden as u8 as f64);
     ui.set_prop(n, spec::prop::TRANSLATE_X, -4.0);

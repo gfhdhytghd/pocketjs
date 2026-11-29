@@ -80,6 +80,11 @@ impl RoundedClip {
         }
         let px = x as f32 + 0.5;
         let py = y as f32 + 0.5;
+        if self.curve == 1 {
+            return crate::corner::contains_scaled((self.x1-self.x0) as f32,
+                (self.y1-self.y0) as f32,self.rx,self.ry,
+                px-self.x0 as f32,py-self.y0 as f32);
+        }
         let cx = if px < self.x0 as f32 + self.rx {
             self.x0 as f32 + self.rx
         } else if px > self.x1 as f32 - self.rx {
@@ -96,7 +101,7 @@ impl RoundedClip {
         };
         let dx = (px - cx) / self.rx;
         let dy = (py - cy) / self.ry;
-        crate::corner::unit_contains(dx, dy, self.curve)
+        dx*dx+dy*dy<=1.0
     }
 }
 

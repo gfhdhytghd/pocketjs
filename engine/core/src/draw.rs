@@ -568,8 +568,7 @@ fn disc_texture(
                     let fy = y as f32 + (sy as f32 + 0.5) / 4.0;
                     let dx = fx - c;
                     let dy = fy - c;
-                    if if curve == 1 { crate::corner::unit_contains(dx/c, dy/c, curve) }
-                        else { dx * dx + dy * dy <= rr } {
+                    if dx * dx + dy * dy <= rr {
                         covered += 1;
                     }
                 }
@@ -759,7 +758,7 @@ fn for_children_in_paint_order(
 /// hysteresis). A focusable with no paint in ANY variant gives no visual
 /// feedback either — give it a bg (any alpha > 0) to make it a hit target.
 /// Circular/arc shapes retain their legacy box approximation; continuous
-/// decoration claims its quartic fill or border ring.
+/// decoration claims its continuous fill or border ring.
 #[allow(clippy::too_many_arguments)]
 fn claims_hit(
     node: &crate::tree::Node,
@@ -2310,8 +2309,7 @@ impl<'a> Walker<'a> {
         }
         let rr = r * r;
         let inset = if curve == 1 {
-            let dy = (sy0 + r - row_y).max(row_y - (sy1-r)).max(0.0);
-            radius_x * (1.0 - crate::corner::extent(dy / r, curve))
+            crate::corner::inset(w,h,radius_x,r,row_y-sy0)
         } else if row_y < sy0 + r {
             let dy = sy0 + r - row_y;
             r - sqrtf((rr - dy * dy).max(0.0))
@@ -2625,7 +2623,7 @@ impl<'a> Walker<'a> {
             // real-PSP frame to 118 ms and grew the texture list unboundedly.
             // Large radii take the analytic span path below instead.
             const DISC_MAX_R: u32 = 32;
-            if r_px <= DISC_MAX_R && (curve == 0 || (rx-r).abs() < 0.0001) {
+            if r_px <= DISC_MAX_R && curve == 0 {
                 if let Some((tex, dim)) = disc_texture(
                     self.discs,
                     self.textures,
@@ -2677,14 +2675,15 @@ impl<'a> Walker<'a> {
             return;
         }
         let rr = r * r;
+        let corner_y = if curve == 1 { (r*crate::corner::EXTENT).min(h*0.5) } else { r };
         let tall_middle = !vertical_gradient(&fill);
         let mid_y0 = if tall_middle {
-            (ceilf(sy0 + r) as i32).max(iy0).min(iy1)
+            (ceilf(sy0 + corner_y) as i32).max(iy0).min(iy1)
         } else {
             iy0
         };
         let mid_y1 = if tall_middle {
-            (floorf(sy1 - r) as i32).max(iy0).min(iy1)
+            (floorf(sy1 - corner_y) as i32).max(iy0).min(iy1)
         } else {
             iy0
         };
@@ -2753,8 +2752,7 @@ impl<'a> Walker<'a> {
 
             let row_y = clampf(py as f32 + 0.5, sy0, sy1);
             let inset = if curve == 1 {
-                let dy = (sy0 + r - row_y).max(row_y - (sy1-r)).max(0.0);
-                rx * (1.0 - crate::corner::extent(dy / r, curve))
+                crate::corner::inset(w,h,rx,r,row_y-sy0)
             } else if row_y < sy0 + r {
                 let dy = sy0 + r - row_y;
                 r - sqrtf((rr - dy * dy).max(0.0))
