@@ -442,6 +442,7 @@ impl<'a> DamageDecoder<'a> {
             }
             spec::draw_op::SURFACE_QUAD => 9,
             spec::draw_op::ROUNDED_CLIP => 5,
+            spec::draw_op::CURVED_CLIP => 6,
             _ => return Err(()),
         };
         let end = start.checked_add(len).ok_or(())?;
@@ -462,7 +463,7 @@ impl<'a> DamageDecoder<'a> {
                 DamageRect::new(crate::layout::floorf(x0) as i32,crate::layout::floorf(y0) as i32,
                     -crate::layout::floorf(-x1) as i32,-crate::layout::floorf(-y1) as i32).intersect(self.clip)
             },
-            spec::draw_op::SCISSOR | spec::draw_op::ROUNDED_CLIP => {
+            spec::draw_op::SCISSOR | spec::draw_op::ROUNDED_CLIP | spec::draw_op::CURVED_CLIP => {
                 if self.depth >= self.stack.len() {
                     return Err(());
                 }

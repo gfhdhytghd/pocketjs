@@ -66,6 +66,7 @@ struct RoundedClip {
     y1: i32,
     rx: f32,
     ry: f32,
+    curve: u32,
 }
 
 impl RoundedClip {
@@ -79,6 +80,11 @@ impl RoundedClip {
         }
         let px = x as f32 + 0.5;
         let py = y as f32 + 0.5;
+        if self.curve == 1 {
+            return crate::corner::contains_scaled((self.x1-self.x0) as f32,
+                (self.y1-self.y0) as f32,self.rx,self.ry,
+                px-self.x0 as f32,py-self.y0 as f32);
+        }
         let cx = if px < self.x0 as f32 + self.rx {
             self.x0 as f32 + self.rx
         } else if px > self.x1 as f32 - self.rx {
@@ -95,7 +101,7 @@ impl RoundedClip {
         };
         let dx = (px - cx) / self.rx;
         let dy = (py - cy) / self.ry;
-        dx * dx + dy * dy <= 1.0
+        dx*dx+dy*dy<=1.0
     }
 }
 
@@ -860,6 +866,7 @@ fn render_scaled_clipped<T: RenderTarget>(
         y1: 0,
         rx: 0.0,
         ry: 0.0,
+        curve: 0,
     }; 32];
     let mut rounded_depth = 0usize;
     let mut depth: usize = 0;
@@ -1006,8 +1013,9 @@ fn render_scaled_clipped<T: RenderTarget>(
                 });
                 i += 3;
             }
-            draw_op::ROUNDED_CLIP => {
-                if i + 5 > words.len() || depth >= stack.len() || rounded_depth >= rounded.len() {
+            draw_op::ROUNDED_CLIP | draw_op::CURVED_CLIP => {
+                let size = if words[i] == draw_op::CURVED_CLIP { 6 } else { 5 };
+                if i + size > words.len() || depth >= stack.len() || rounded_depth >= rounded.len() {
                     return;
                 }
                 stack[depth] = clip;
@@ -1020,6 +1028,8 @@ fn render_scaled_clipped<T: RenderTarget>(
                 if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
                     return;
                 }
+                let curve = if size == 6 { words[i+5] } else { 0 };
+                if curve > 1 || (size == 6 && (rx > w as f32*0.5 || ry > h as f32*0.5)) { return; }
                 let shape = RoundedClip {
                     x0: x,
                     y0: y,
@@ -1027,6 +1037,7 @@ fn render_scaled_clipped<T: RenderTarget>(
                     y1: y + h,
                     rx,
                     ry,
+                    curve,
                 };
                 rounded[rounded_depth] = shape;
                 rounded_depth += 1;
@@ -1036,7 +1047,7 @@ fn render_scaled_clipped<T: RenderTarget>(
                     x1: x + w,
                     y1: y + h,
                 });
-                i += 5;
+                i += size;
             }
             draw_op::SCISSOR_POP => {
                 if depth > 0 {

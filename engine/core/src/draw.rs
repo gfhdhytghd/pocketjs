@@ -493,17 +493,31 @@ fn fill_color_at(
 /// render as four O(1) corner TEX_QUADs + three RECTs instead of per-row
 /// coverage spans (the spans measured ~7 ms/frame of CPU on real PSP
 /// hardware for rounded-heavy screens).
+struct ShapeMask {
+    key: (u32,u32,u32,u32),
+    handle: i32,
+    last_used: u64,
+}
+
 pub struct DiscCache {
     /// (logical radius px, generation-tagged texture handle). Handles re-validate
     /// through `tex_resolve` on every use: `free_texture` is allowed to free
     /// a disc slot (JS misuse), which simply goes stale here and re-bakes.
-    entries: Vec<(u32, i32)>,
+    entries: Vec<((u32, u32, u32), i32)>,
+    masks: Vec<ShapeMask>,
 }
 
 impl DiscCache {
+    #[cfg(test)]
+    pub(crate) fn entries_len_for_test(&self) -> usize { self.entries.len() }
+
+    #[cfg(test)]
+    pub(crate) fn mask_entries_for_test(&self) -> usize { self.masks.len() }
+
     pub const fn new() -> DiscCache {
         DiscCache {
             entries: Vec::new(),
+            masks: Vec::new(),
         }
     }
 }
@@ -525,6 +539,7 @@ fn disc_texture(
     tex_free: &mut Vec<u32>,
     r_px: u32,
     raster_density: u32,
+    curve: u32,
 ) -> Option<(u32, u32)> {
     let raster_radius = r_px.checked_mul(raster_density)?;
     let size = 2u32.checked_mul(raster_radius)?;
@@ -532,13 +547,14 @@ fn disc_texture(
     if dim > spec::TEX_MAX_DIM {
         return None;
     }
-    if let Some(&(_, handle)) = cache.entries.iter().find(|&&(r, _)| r == r_px) {
+    let key = (r_px, raster_density, curve);
+    if let Some(&(_, handle)) = cache.entries.iter().find(|&&(k, _)| k == key) {
         // Re-validate: a freed disc slot (free_texture on our handle) goes
         // stale here; drop the entry and re-bake below.
         if crate::tex_resolve(textures, handle).is_some() {
             return Some((handle as u32, dim));
         }
-        cache.entries.retain(|&(r, _)| r != r_px);
+        cache.entries.retain(|&(k, _)| k != key);
     }
     let byte_len = (dim * dim * 4) as usize;
     let mut px = alloc::vec![0u8; byte_len];
@@ -601,8 +617,72 @@ fn disc_texture(
     if handle < 0 {
         return None;
     }
-    cache.entries.push((r_px, handle));
+    cache.entries.push((key, handle));
     Some((handle as u32, dim))
+}
+
+// Density-scaled AA for small continuous flat fills. The full shape is
+// sampled once; its RGB stays white and coverage modulates any fill colour.
+// Eight entries / <=512KiB each bound CPU backing memory at 4MiB. Entries
+// used in this draw frame cannot be evicted while its DrawList is being built.
+fn continuous_mask(
+    cache: &mut DiscCache, textures: &mut Vec<crate::TexSlot>, free: &mut Vec<u32>,
+    w: u32,h: u32,r: f32,density: u32,frame: u64,
+) -> Option<(u32,u32,u32)> {
+    const MAX_MASKS: usize=8;
+    let pw=w.checked_mul(density)?;let ph=h.checked_mul(density)?;
+    if pw==0 || ph==0 || pw>spec::TEX_MAX_DIM || ph>spec::TEX_MAX_DIM {return None;}
+    let tw=pow2_at_least(pw);let th=pow2_at_least(ph);
+    if w==0 || h==0 || tw>spec::TEX_MAX_DIM || th>spec::TEX_MAX_DIM || tw*th*4>512*1024 {return None;}
+    let r=r.min(w as f32*0.5).min(h as f32*0.5);
+    let key=(w,h,r.to_bits(),density);
+    if let Some(entry)=cache.masks.iter_mut().find(|e|e.key==key) {
+        if crate::tex_resolve(textures,entry.handle).is_some() {
+            entry.last_used=frame;return Some((entry.handle as u32,tw,th));
+        }
+    }
+    cache.masks.retain(|e|crate::tex_resolve(textures,e.handle).is_some());
+    if cache.masks.len()>=MAX_MASKS {
+        let index=cache.masks.iter().enumerate().filter(|(_,e)|e.last_used!=frame)
+            .min_by_key(|(_,e)|e.last_used).map(|(i,_)|i)?;
+        let old=cache.masks.remove(index);
+        if let Some(slot)=crate::tex_resolve(textures,old.handle) {
+            let entry=&mut textures[slot as usize];entry.tex=None;
+            entry.gen=((entry.gen as u32+1)&crate::TEX_GEN_MASK) as u16;free.push(slot);
+        }
+    }
+    let len=(tw*th*4) as usize;let mut px=alloc::vec![255u8;len];
+    for n in (3..len).step_by(4) {px[n]=0;}
+    let d=density as f32;
+    for y in 0..ph {
+        let mut left=[0.0f32;4];
+        for sy in 0..4 {left[sy]=crate::corner::inset(w as f32,h as f32,r,r,(y as f32+(sy as f32+0.5)/4.0)/d);}
+        let mut min_left=w as f32;let mut max_left=0.0f32;
+        for &value in &left {min_left=min_left.min(value);max_left=max_left.max(value);}
+        let min_left=min_left*d;let max_left=max_left*d;
+        for x in 0..pw {
+            let lo=x as f32+0.125;let hi=x as f32+0.875;
+            let coverage=if lo>=max_left+0.001 && hi<=pw as f32-max_left-0.001 {16}
+            else if hi<min_left-0.001 || lo>pw as f32-min_left+0.001 {0}
+            else {
+                let mut covered=0u32;
+                for sy in 0..4 {for sx in 0..4 {
+                    let fx=(x as f32+(sx as f32+0.5)/4.0)/d;
+                    if fx>=left[sy] && fx<=w as f32-left[sy] {covered+=1;}
+                }}
+                covered
+            };
+            px[((y*tw+x)*4+3) as usize]=((coverage*255+8)/16) as u8;
+        }
+    }
+    let mut chunks=alloc::vec![0u128;len.div_ceil(16)];
+    unsafe {core::ptr::copy_nonoverlapping(px.as_ptr(),chunks.as_mut_ptr() as *mut u8,len);}
+    let handle=crate::tex_alloc(textures,free,crate::Texture {
+        data:chunks,byte_len:len,w:tw,h:th,psm:spec::psm::PSM_8888,palette:None,linear:true,revision:0,
+    });
+    if handle<0 {return None;}
+    cache.masks.push(ShapeMask {key,handle,last_used:frame});
+    Some((handle as u32,tw,th))
 }
 
 #[inline]
@@ -752,7 +832,8 @@ fn for_children_in_paint_order(
 /// hit result must not flip with the focus state it itself produces (no
 /// hysteresis). A focusable with no paint in ANY variant gives no visual
 /// feedback either — give it a bg (any alpha > 0) to make it a hit target.
-/// Rounded/arc shapes claim their full box (corner approximation).
+/// Circular/arc shapes retain their legacy box approximation; continuous
+/// decoration claims its continuous fill or border ring.
 #[allow(clippy::too_many_arguments)]
 fn claims_hit(
     node: &crate::tree::Node,
@@ -775,7 +856,7 @@ fn claims_hit(
             .record(node.style_id)
             .is_some_and(|rec| !rec.focus.is_empty() || !rec.active.is_empty())
     {
-        return true;
+        return r.corner_curve != 1 || r.radius <= 0.0 || continuous_claims(r,lx,ly,w,h);
     }
     // Border/bevel-only ink: claim the edge band it actually paints.
     let mut band = 0.0f32;
@@ -787,7 +868,19 @@ fn claims_hit(
     {
         band = band.max(r.bevel_width * 2.0); // two nested rings
     }
+    if r.corner_curve == 1 && band > 0.0 {
+        return continuous_claims(r,lx,ly,w,h);
+    }
     band > 0.0 && (lx < band || ly < band || lx >= w - band || ly >= h - band)
+}
+
+fn continuous_claims(r: &style::Resolved, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !crate::corner::contains(w,h,r.radius,1,x,y) { return false; }
+    if alpha(r.bg_color) > 0 || r.grad_dir != NO_GRADIENT { return true; }
+    let bw = r.border_width.max(0.0).min(w*0.5).min(h*0.5);
+    // Variant-only hotspots retain their shape even while their fill is absent.
+    if bw <= 0.0 || alpha(r.border_color) == 0 { return true; }
+    !crate::corner::contains(w-2.0*bw,h-2.0*bw,(r.radius-bw).max(0.0),1,x-bw,y-bw)
 }
 
 /// Topmost node at a logical point (spec op hitTest) — paint-order hit
@@ -803,8 +896,8 @@ fn claims_hit(
 /// per node (the DevTools inspector shares this limit), and swallowing the
 /// hit beats clicking whatever sits BEHIND visible 3D content.
 /// Returns the generation-tagged id, or 0.
-pub fn hit_test(tree: &Tree, styles: &StyleTable, screen: (f32, f32), x: f32, y: f32) -> i32 {
-    hit_test_root(tree, styles, spec::ROOT_ID, screen, x, y)
+pub fn hit_test(tree: &Tree, styles: &StyleTable, screen: (f32, f32), x: f32, y: f32, continuous: bool) -> i32 {
+    hit_test_root(tree, styles, spec::ROOT_ID, screen, x, y, continuous)
 }
 
 pub fn hit_test_root(
@@ -814,8 +907,9 @@ pub fn hit_test_root(
     screen: (f32, f32),
     x: f32,
     y: f32,
+    continuous: bool,
 ) -> i32 {
-    hit_point(tree, styles, root_id, screen, x, y, true)
+    hit_point(tree, styles, root_id, screen, x, y, true, continuous)
 }
 
 /// Topmost node at a logical point by LAYOUT BOX alone (spec op
@@ -830,8 +924,9 @@ pub fn hit_test_bounds(
     screen: (f32, f32),
     x: f32,
     y: f32,
+    continuous: bool,
 ) -> i32 {
-    hit_test_bounds_root(tree, styles, spec::ROOT_ID, screen, x, y)
+    hit_test_bounds_root(tree, styles, spec::ROOT_ID, screen, x, y, continuous)
 }
 
 pub fn hit_test_bounds_root(
@@ -841,8 +936,9 @@ pub fn hit_test_bounds_root(
     screen: (f32, f32),
     x: f32,
     y: f32,
+    continuous: bool,
 ) -> i32 {
-    hit_point(tree, styles, root_id, screen, x, y, false)
+    hit_point(tree, styles, root_id, screen, x, y, false, continuous)
 }
 
 fn hit_point(
@@ -853,6 +949,7 @@ fn hit_point(
     x: f32,
     y: f32,
     ink: bool,
+    continuous: bool,
 ) -> i32 {
     let Some(root_slot) = tree.resolve(root_id) else {
         return 0;
@@ -869,6 +966,7 @@ fn hit_point(
         x,
         y,
         ink,
+        continuous,
         &mut hit,
     );
     hit
@@ -886,6 +984,7 @@ fn hit_walk(
     px: f32,
     py: f32,
     ink: bool,
+    continuous: bool,
     hit: &mut i32,
 ) {
     // The point is fixed, so a clip that excludes it excludes the node AND
@@ -894,7 +993,8 @@ fn hit_walk(
         return;
     }
     let node = &tree.slots[slot as usize];
-    let r = style::resolve(node, styles, true);
+    let mut r = style::resolve(node, styles, true);
+    if !continuous { r.corner_curve = 0; }
     if r.display == spec::Display::None as u8 {
         return;
     }
@@ -909,7 +1009,10 @@ fn hit_walk(
     let inside = local.is_some_and(|(lx, ly)| lx >= 0.0 && lx < l.w && ly >= 0.0 && ly < l.h);
     if inside && r.hit_pass == 0 {
         let (lx, ly) = local.unwrap();
-        if !ink || claims_hit(node, &r, styles, lx, ly, l.w, l.h) {
+        let mut ink_style = r;
+        // Rotation retains the renderer's documented square-decoration fallback.
+        if !world.is_axis_aligned() { ink_style.corner_curve = 0; }
+        if !ink || claims_hit(node, &ink_style, styles, lx, ly, l.w, l.h) {
             *hit = node.id(slot);
         }
     }
@@ -919,6 +1022,12 @@ fn hit_walk(
     }
     let mut child_clip = clip;
     if r.overflow == spec::Overflow::Hidden as u8 {
+        // A clipped child cannot receive a hit in a visibly clipped-out corner.
+        // The parent's own bounds hit remains rectangular.
+        if r.corner_curve == 1 && world.is_axis_aligned()
+            && !local.is_some_and(|(lx,ly)| crate::corner::contains(l.w,l.h,r.radius,1,lx,ly)) {
+            return;
+        }
         child_clip = clip.intersect(&world_aabb_of(screen, &world, l.w, l.h));
         if !child_clip.contains(px, py) {
             return;
@@ -935,7 +1044,7 @@ fn hit_walk(
     }
     for_children_in_paint_order(tree, styles, slot, |cs| {
         hit_walk(
-            tree, styles, screen, cs, world, op, child_clip, px, py, ink, hit,
+            tree, styles, screen, cs, world, op, child_clip, px, py, ink, continuous, hit,
         );
     });
 }
@@ -967,6 +1076,7 @@ struct Walker<'a> {
     discs: &'a mut DiscCache,
     raster_density: u32,
     rounded_clip_supported: bool,
+    continuous_corners_supported: bool,
     subpixel_glyphs_supported: bool,
     subpixel_images_supported: bool,
     /// DevTools: slot to capture the world AABB of (u32::MAX = none).
@@ -992,6 +1102,7 @@ pub fn build(
     discs: &mut DiscCache,
     raster_density: u32,
     rounded_clip_supported: bool,
+    continuous_corners_supported: bool,
     subpixel_glyphs_supported: bool,
     subpixel_images_supported: bool,
     dl: &mut DrawList,
@@ -1016,6 +1127,7 @@ pub fn build(
         discs,
         raster_density,
         rounded_clip_supported,
+        continuous_corners_supported,
         subpixel_glyphs_supported,
         subpixel_images_supported,
         dl,
@@ -1041,6 +1153,7 @@ pub fn build_root(
     discs: &mut DiscCache,
     raster_density: u32,
     rounded_clip_supported: bool,
+    continuous_corners_supported: bool,
     subpixel_glyphs_supported: bool,
     subpixel_images_supported: bool,
     dl: &mut DrawList,
@@ -1078,6 +1191,7 @@ pub fn build_root(
         discs,
         raster_density,
         rounded_clip_supported,
+        continuous_corners_supported,
         subpixel_glyphs_supported,
         subpixel_images_supported,
         inspect_slot,
@@ -1175,7 +1289,8 @@ impl<'a> Walker<'a> {
         dl: &mut DrawList,
     ) {
         let node = &self.tree.slots[slot as usize];
-        let r = style::resolve(node, self.styles, true);
+        let mut r = style::resolve(node, self.styles, true);
+        if !self.continuous_corners_supported { r.corner_curve = 0; }
         // The provider gate accumulates EXACTLY like layout.rs build() —
         // one shared predicate (Resolved::declares_transform), so the draw
         // walk and the layout record can only diverge when a transform
@@ -1207,10 +1322,10 @@ impl<'a> Walker<'a> {
         let bg_color = scale_alpha(r.bg_color, op);
         let border_color = scale_alpha(r.border_color, op);
         let rounded_border = r.radius > 0.0 && r.border_width > 0.0 && alpha(border_color) > 0;
-        let rounded_ring = rounded_border && (has_grad || alpha(bg_color) > 0);
+        let rounded_ring = rounded_border && r.corner_curve == 0 && (has_grad || alpha(bg_color) > 0);
 
         if r.shadow > 0 && (alpha(bg_color) > 0 || has_grad) {
-            self.emit_shadow(dl, &world, l.w, l.h, r.radius, r.shadow, op, &clip);
+            self.emit_shadow(dl, &world, l.w, l.h, r.radius, r.corner_curve, r.shadow, op, &clip);
         }
 
         let is_arc = r.arc_width > 0.0 && r.arc_sweep != 0.0;
@@ -1238,6 +1353,7 @@ impl<'a> Walker<'a> {
                 l.w,
                 l.h,
                 r.radius,
+                r.corner_curve,
                 Fill::Flat(border_color),
                 &clip,
             );
@@ -1262,6 +1378,7 @@ impl<'a> Walker<'a> {
                     l.w - bw,
                     l.h - bw,
                     (r.radius - bw).max(0.0),
+                    r.corner_curve,
                     fill,
                     &clip,
                 );
@@ -1274,6 +1391,7 @@ impl<'a> Walker<'a> {
                     l.w - bw,
                     l.h - bw,
                     (r.radius - bw).max(0.0),
+                    r.corner_curve,
                     Fill::Flat(bg_color),
                     &clip,
                 );
@@ -1290,7 +1408,7 @@ impl<'a> Walker<'a> {
                 to: scale_alpha(r.grad_to, op),
                 dir: r.grad_dir,
             };
-            self.emit_rounded_box(dl, &world, 0.0, 0.0, l.w, l.h, r.radius, fill, &clip);
+            self.emit_rounded_box(dl, &world, 0.0, 0.0, l.w, l.h, r.radius, r.corner_curve, fill, &clip);
         } else if alpha(bg_color) > 0 {
             self.emit_rounded_box(
                 dl,
@@ -1300,6 +1418,7 @@ impl<'a> Walker<'a> {
                 l.w,
                 l.h,
                 r.radius,
+                r.corner_curve,
                 Fill::Flat(bg_color),
                 &clip,
             );
@@ -1317,6 +1436,7 @@ impl<'a> Walker<'a> {
                     l.w,
                     l.h,
                     r.radius,
+                r.corner_curve,
                     bw,
                     Fill::Flat(border_color),
                     &clip,
@@ -1446,13 +1566,15 @@ impl<'a> Walker<'a> {
                 let y0 = roundf(world.ty);
                 let x1 = roundf(world.tx + l.w * world.a);
                 let y1 = roundf(world.ty + l.h * world.d);
-                let rx = (r.radius * world.a).min((x1 - x0) * 0.5).max(0.0);
-                let ry = (r.radius * world.d).min((y1 - y0) * 0.5).max(0.0);
-                dl.words.push(spec::draw_op::ROUNDED_CLIP);
+                let clip_radius = if r.corner_curve == 1 { r.radius.min(l.w*0.5).min(l.h*0.5) } else { r.radius };
+                let rx = (clip_radius * world.a).min((x1 - x0) * 0.5).max(0.0);
+                let ry = (clip_radius * world.d).min((y1 - y0) * 0.5).max(0.0);
+                dl.words.push(if r.corner_curve == 1 { spec::draw_op::CURVED_CLIP } else { spec::draw_op::ROUNDED_CLIP });
                 dl.words.push(xy_word(x0, y0));
                 dl.words.push(wh_word(x1 - x0, y1 - y0));
                 dl.words.push(rx.to_bits());
                 dl.words.push(ry.to_bits());
+                if r.corner_curve == 1 { dl.words.push(1); }
             } else {
                 dl.words.push(spec::draw_op::SCISSOR);
                 dl.words.push(xy_word(child_clip.x0, child_clip.y0));
@@ -2247,6 +2369,8 @@ impl<'a> Walker<'a> {
         sx1: f32,
         sy1: f32,
         radius: f32,
+        radius_x: f32,
+        curve: u32,
         row_y: f32,
     ) -> Option<(f32, f32)> {
         if sx1 <= sx0 || sy1 <= sy0 || row_y < sy0 || row_y > sy1 {
@@ -2254,12 +2378,14 @@ impl<'a> Walker<'a> {
         }
         let w = sx1 - sx0;
         let h = sy1 - sy0;
-        let r = radius.min(w * 0.5).min(h * 0.5);
+        let r = if curve == 1 { radius.min(h * 0.5) } else { radius.min(w * 0.5).min(h * 0.5) };
         if r <= 0.5 {
             return Some((sx0, sx1));
         }
         let rr = r * r;
-        let inset = if row_y < sy0 + r {
+        let inset = if curve == 1 {
+            crate::corner::inset(w,h,radius_x,r,row_y-sy0)
+        } else if row_y < sy0 + r {
             let dy = sy0 + r - row_y;
             r - sqrtf((rr - dy * dy).max(0.0))
         } else if row_y > sy1 - r {
@@ -2400,6 +2526,7 @@ impl<'a> Walker<'a> {
         x1: f32,
         y1: f32,
         radius: f32,
+        curve: u32,
         border_width: f32,
         fill: Fill,
         clip: &Clip,
@@ -2423,7 +2550,10 @@ impl<'a> Walker<'a> {
         let h = sy1 - sy0;
         let scale_y = world.d.max(0.0);
         let bw = (border_width * scale_y).min(w * 0.5).min(h * 0.5);
-        let r = (radius * scale_y).min(w * 0.5).min(h * 0.5);
+        let r = if curve == 1 {
+            radius.max(0.0).min((x1-x0)*0.5).min((y1-y0)*0.5) * scale_y
+        } else { (radius * scale_y).min(w * 0.5).min(h * 0.5) };
+        let rx = if curve == 1 { r * world.a / scale_y } else { r };
         if bw <= 0.0 || r <= 0.5 {
             let local_bw = if scale_y > 0.0 {
                 bw / scale_y
@@ -2447,9 +2577,10 @@ impl<'a> Walker<'a> {
             return;
         }
 
-        let inner_sx0 = sx0 + bw;
+        let bwx = if curve == 1 { border_width * world.a } else { bw };
+        let inner_sx0 = sx0 + bwx;
         let inner_sy0 = sy0 + bw;
-        let inner_sx1 = sx1 - bw;
+        let inner_sx1 = sx1 - bwx;
         let inner_sy1 = sy1 - bw;
         let inner_r = (r - bw).max(0.0);
         let has_inner = inner_sx1 > inner_sx0 && inner_sy1 > inner_sy0;
@@ -2461,7 +2592,7 @@ impl<'a> Walker<'a> {
             }
             let row_y = clampf(py as f32 + 0.5, sy0, sy1);
             let Some((outer_x0, outer_x1)) =
-                self.rounded_interval_at_row(sx0, sy0, sx1, sy1, r, row_y)
+                self.rounded_interval_at_row(sx0, sy0, sx1, sy1, r, rx, curve, row_y)
             else {
                 continue;
             };
@@ -2474,6 +2605,8 @@ impl<'a> Walker<'a> {
                     inner_sx1,
                     inner_sy1,
                     inner_r,
+                    (rx - border_width * world.a).max(0.0),
+                    curve,
                     inner_row_y,
                 )
             } else {
@@ -2529,6 +2662,7 @@ impl<'a> Walker<'a> {
         x1: f32,
         y1: f32,
         radius: f32,
+        curve: u32,
         fill: Fill,
         clip: &Clip,
     ) {
@@ -2544,10 +2678,30 @@ impl<'a> Walker<'a> {
         let w = sx1 - sx0;
         let h = sy1 - sy0;
         let scale_y = world.d.max(0.0);
-        let r = (radius * scale_y).min(w * 0.5).min(h * 0.5);
+        let r = if curve == 1 {
+            radius.max(0.0).min((x1-x0)*0.5).min((y1-y0)*0.5) * scale_y
+        } else { (radius * scale_y).min(w * 0.5).min(h * 0.5) };
+        let rx = if curve == 1 { r * world.a / scale_y } else { r };
         if r <= 0.5 {
             self.emit_box(dl, world, x0, y0, x1, y1, fill, clip);
             return;
+        }
+        if curve==1 && r<=32.0 && (rx-r).abs()<0.0001 {
+            if let Fill::Flat(color)=fill {
+                let qx0=roundf(sx0);let qy0=roundf(sy0);let qx1=roundf(sx1);let qy1=roundf(sy1);
+                let qw=(qx1-qx0).max(0.0) as u32;let qh=(qy1-qy0).max(0.0) as u32;
+                if qx1<=clip.x0 || qy1<=clip.y0 || qx0>=clip.x1 || qy0>=clip.y1 {return;}
+                if let Some((tex,tw,th))=continuous_mask(self.discs,self.textures,self.tex_free,qw,qh,r,self.raster_density,self.frame) {
+                    let c=Clip {x0:qx0.max(clip.x0),y0:qy0.max(clip.y0),x1:qx1.min(clip.x1),y1:qy1.min(clip.y1)};
+                    if !c.is_empty() {
+                        let d=self.raster_density as f32;
+                        dl.words.extend_from_slice(&[spec::draw_op::TEX_QUAD,tex,xy_word(c.x0,c.y0),wh_word(c.x1-c.x0,c.y1-c.y0),
+                            ((c.x0-qx0)*d/tw as f32).to_bits(),((c.y0-qy0)*d/th as f32).to_bits(),
+                            ((c.x1-qx0)*d/tw as f32).to_bits(),((c.y1-qy0)*d/th as f32).to_bits(),color]);
+                    }
+                    return;
+                }
+            }
         }
         // Flat fills: four baked-disc corner sprites + three rects — O(1)
         // ops per box instead of per-row coverage spans (the spans cost
@@ -2561,13 +2715,14 @@ impl<'a> Walker<'a> {
             // real-PSP frame to 118 ms and grew the texture list unboundedly.
             // Large radii take the analytic span path below instead.
             const DISC_MAX_R: u32 = 32;
-            if r_px <= DISC_MAX_R {
+            if r_px <= DISC_MAX_R && curve == 0 {
                 if let Some((tex, dim)) = disc_texture(
                     self.discs,
                     self.textures,
                     self.tex_free,
                     r_px,
                     self.raster_density,
+                    curve,
                 ) {
                     // RECT/TEX_QUAD encode integer x/y plus integer width/height.
                     // Quantize the shared outer edges once before splitting the
@@ -2612,14 +2767,15 @@ impl<'a> Walker<'a> {
             return;
         }
         let rr = r * r;
+        let corner_y = if curve == 1 { (r*crate::corner::EXTENT).min(h*0.5) } else { r };
         let tall_middle = !vertical_gradient(&fill);
         let mid_y0 = if tall_middle {
-            (ceilf(sy0 + r) as i32).max(iy0).min(iy1)
+            (ceilf(sy0 + corner_y) as i32).max(iy0).min(iy1)
         } else {
             iy0
         };
         let mid_y1 = if tall_middle {
-            (floorf(sy1 - r) as i32).max(iy0).min(iy1)
+            (floorf(sy1 - corner_y) as i32).max(iy0).min(iy1)
         } else {
             iy0
         };
@@ -2687,7 +2843,9 @@ impl<'a> Walker<'a> {
             }
 
             let row_y = clampf(py as f32 + 0.5, sy0, sy1);
-            let inset = if row_y < sy0 + r {
+            let inset = if curve == 1 {
+                crate::corner::inset(w,h,rx,r,row_y-sy0)
+            } else if row_y < sy0 + r {
                 let dy = sy0 + r - row_y;
                 r - sqrtf((rr - dy * dy).max(0.0))
             } else if row_y > sy1 - r {
@@ -2762,6 +2920,7 @@ impl<'a> Walker<'a> {
         w: f32,
         h: f32,
         radius: f32,
+        curve: u32,
         level: u32,
         opacity: f32,
         clip: &Clip,
@@ -2784,6 +2943,7 @@ impl<'a> Walker<'a> {
                 w + spread + dx,
                 h + spread + dy,
                 radius + spread,
+                curve,
                 Fill::Flat(color),
                 clip,
             );

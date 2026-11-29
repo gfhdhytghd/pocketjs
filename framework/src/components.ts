@@ -37,6 +37,7 @@ export {
   Sprite,
   CompositorSurface,
   type ViewProps,
+  type CornerCurve,
   type TextProps,
   type ImageProps,
   type SpriteProps,

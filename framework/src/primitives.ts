@@ -11,7 +11,8 @@ export type { AccessibilityProps, AccessibilityRole, AccessibilityState, Accessi
 import { createElement, spread } from "./renderer.ts";
 import type { NodeMirror } from "./renderer.ts";
 
-type StyleObject = Record<string, number | string>;
+export type CornerCurve = "circular" | "continuous";
+type StyleObject = Record<string, number | string> & { cornerCurve?: CornerCurve };
 type RefProp =
   | ((node: NodeMirror) => void)
   | { current: NodeMirror | null }

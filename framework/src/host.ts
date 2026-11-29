@@ -505,6 +505,11 @@ export function encodePropValue(
   prop: PropName,
   value: number | string,
 ): number {
+  if (prop === "cornerCurve") {
+    if (value === "circular" || value === 0) return 0;
+    if (value === "continuous" || value === 1) return 1;
+    throw new Error(`PocketJS: invalid cornerCurve ${value}`);
+  }
   const kind = PROP_VALUE_KIND[prop];
   if (typeof value === "string") {
     if (kind === VALUE_KIND.color) return parseHexColor(value);

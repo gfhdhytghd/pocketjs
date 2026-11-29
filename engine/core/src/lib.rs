@@ -36,6 +36,7 @@ pub mod anim;
 pub mod accessibility;
 pub mod codec;
 pub mod damage;
+mod corner;
 pub mod draw;
 pub mod layout;
 pub mod pak;
@@ -288,6 +289,7 @@ pub struct Ui {
     /// commands ROUNDED_CLIP (op 11) and GLYPH_RUN_XFORM (op 12). Default-off
     /// keeps legacy fixed-function consumers on their original command set.
     rounded_clip_supported: bool,
+    continuous_corners_supported: bool,
     subpixel_glyphs_supported: bool,
     subpixel_images_supported: bool,
     /// Changes whenever raster-visible resource bytes or tables change.
@@ -408,6 +410,7 @@ impl Ui {
             discs: draw::DiscCache::new(),
             raster_density,
             rounded_clip_supported: false,
+            continuous_corners_supported: false,
             subpixel_glyphs_supported: false,
             subpixel_images_supported: false,
             raster_revision: 1,
@@ -441,6 +444,13 @@ impl Ui {
     /// rectangular overflow scissors and upright transformed glyph cells.
     pub fn set_rounded_clip_supported(&mut self, supported: bool) {
         self.rounded_clip_supported = supported;
+    }
+
+    /// Enable continuous Bezier decoration and CURVED_CLIP (op 15). Only Android Vulkan
+    /// and the CPU reference decoder currently implement this contract.
+    pub fn set_continuous_corners_supported(&mut self, supported: bool) {
+        self.continuous_corners_supported = supported;
+        if supported { self.rounded_clip_supported = true; }
     }
 
     /// Opt into GLYPH_RUN_F32 (op 13). The host decoder must support float
@@ -986,6 +996,7 @@ impl Ui {
                 }
                 x if x == spec::draw_op::SURFACE_QUAD => 9,
                 x if x == spec::draw_op::ROUNDED_CLIP => 5,
+                x if x == spec::draw_op::CURVED_CLIP => 6,
                 _ => break,
             };
             let Some(end) = i.checked_add(len) else { break };
@@ -1229,7 +1240,7 @@ impl Ui {
         if self.layout.needs() {
             layout::relayout(&mut self.tree, &self.styles, &self.fonts, &mut self.layout);
         }
-        draw::hit_test(&self.tree, &self.styles, self.layout.viewport, x, y)
+        draw::hit_test(&self.tree, &self.styles, self.layout.viewport, x, y, self.continuous_corners_supported)
     }
 
     /// `hit_test`'s bounds-only twin (spec op hitTestBounds): pure layout
@@ -1239,7 +1250,7 @@ impl Ui {
         if self.layout.needs() {
             layout::relayout(&mut self.tree, &self.styles, &self.fonts, &mut self.layout);
         }
-        draw::hit_test_bounds(&self.tree, &self.styles, self.layout.viewport, x, y)
+        draw::hit_test_bounds(&self.tree, &self.styles, self.layout.viewport, x, y, self.continuous_corners_supported)
     }
 
     pub fn hit_test_auxiliary(&mut self, x: f32, y: f32) -> i32 {
@@ -1260,6 +1271,7 @@ impl Ui {
             auxiliary.layout.viewport,
             x,
             y,
+            self.continuous_corners_supported,
         )
     }
 
@@ -1281,6 +1293,7 @@ impl Ui {
             auxiliary.layout.viewport,
             x,
             y,
+            self.continuous_corners_supported,
         )
     }
 
@@ -1297,8 +1310,9 @@ impl Ui {
         let screen = self.layout.viewport;
         let tree = &self.tree;
         let styles = &self.styles;
+        let continuous = self.continuous_corners_supported;
         self.touch_table.resolve(packed, out, |x, y| {
-            draw::hit_test_bounds(tree, styles, screen, x, y)
+            draw::hit_test_bounds(tree, styles, screen, x, y, continuous)
         })
     }
 
@@ -1317,8 +1331,9 @@ impl Ui {
         let screen = auxiliary.layout.viewport;
         let tree = &self.tree;
         let styles = &self.styles;
+        let continuous = self.continuous_corners_supported;
         auxiliary.touch_table.resolve(packed, out, |x, y| {
-            draw::hit_test_bounds_root(tree, styles, root, screen, x, y)
+            draw::hit_test_bounds_root(tree, styles, root, screen, x, y, continuous)
         })
     }
 
@@ -1567,6 +1582,7 @@ impl Ui {
             &mut self.discs,
             self.raster_density,
             self.rounded_clip_supported,
+            self.continuous_corners_supported,
             self.subpixel_glyphs_supported,
             self.subpixel_images_supported,
             &mut self.draw_list,
@@ -1597,6 +1613,7 @@ impl Ui {
                 &mut self.discs,
                 self.raster_density,
                 self.rounded_clip_supported,
+            self.continuous_corners_supported,
             self.subpixel_glyphs_supported,
             self.subpixel_images_supported,
                 &mut self.draw_list,
@@ -1652,6 +1669,7 @@ impl Ui {
             &mut self.discs,
             self.raster_density,
             self.rounded_clip_supported,
+            self.continuous_corners_supported,
             self.subpixel_glyphs_supported,
             self.subpixel_images_supported,
             &mut auxiliary.draw_list,
@@ -1682,6 +1700,7 @@ impl Ui {
                 &mut self.discs,
                 self.raster_density,
                 self.rounded_clip_supported,
+            self.continuous_corners_supported,
             self.subpixel_glyphs_supported,
             self.subpixel_images_supported,
                 &mut auxiliary.draw_list,

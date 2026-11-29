@@ -228,7 +228,7 @@ fn decode_wh(word: u32) -> (i32, i32) {
 /// Walk a DrawList asserting the pinned CPU-clip invariant: every coordinate
 /// in [0, SCREEN_W] x [0, SCREEN_H], rect extents in range, scissors
 /// balanced, only known ops. Returns per-op counts (indexed by op code).
-fn validate_drawlist(words: &[u32]) -> [u32; 15] {
+fn validate_drawlist(words: &[u32]) -> [u32; 16] {
     let (sw, sh) = (spec::SCREEN_W as i32, spec::SCREEN_H as i32);
     let xy_ok = |w: u32| {
         let (x, y) = decode_xy(w);
@@ -246,7 +246,7 @@ fn validate_drawlist(words: &[u32]) -> [u32; 15] {
             "rect exceeds screen: {x},{y} {w}x{h}"
         );
     };
-    let mut counts = [0u32; 15];
+    let mut counts = [0u32; 16];
     let mut depth = 0i32;
     let mut i = 0usize;
     while i < words.len() {
@@ -331,7 +331,7 @@ fn validate_drawlist(words: &[u32]) -> [u32; 15] {
                 depth += 1;
                 i += 3;
             }
-            spec::draw_op::ROUNDED_CLIP => {
+            spec::draw_op::ROUNDED_CLIP | spec::draw_op::CURVED_CLIP => {
                 // Unlike paint coordinates, clip metadata may start
                 // off-screen so a translated circle keeps its centre.
                 let (w, h) = ((words[i + 2] & 0xffff) as f32, (words[i + 2] >> 16) as f32);
@@ -340,7 +340,7 @@ fn validate_drawlist(words: &[u32]) -> [u32; 15] {
                 assert!(rx.is_finite() && ry.is_finite() && rx >= 0.0 && ry >= 0.0);
                 assert!(rx <= w * 0.5 && ry <= h * 0.5);
                 depth += 1;
-                i += 5;
+                i += if op == spec::draw_op::CURVED_CLIP { assert_eq!(words[i+5],1); 6 } else { 5 };
             }
             spec::draw_op::SCISSOR_POP => {
                 depth -= 1;
@@ -5172,4 +5172,375 @@ fn font_requirement_revision_changes_only_for_relevant_tree_and_style_state() {
     ui.insert_before(spec::ROOT_ID, text, 0);
     assert_ne!(ui.font_requirement_revision(), styled);
     assert_eq!(ui.required_font_slots(), vec![7]);
+}
+
+// Continuous corners are opt-in, keeping circular output and touch bounds stable.
+fn continuous_fixture(curve: bool, supported: bool, gradient: bool, border: bool) -> (Ui, i32) {
+    let mut ui = Ui::new();
+    ui.set_viewport(160.0, 80.0);
+    ui.set_rounded_clip_supported(true);
+    ui.set_continuous_corners_supported(supported);
+    let n = ui.create_node(spec::NodeType::View as u8);
+    for (p, v) in [
+        (spec::prop::WIDTH, 132.0),
+        (spec::prop::HEIGHT, 44.0),
+        (spec::prop::RADIUS, 22.0),
+        (spec::prop::BG_COLOR, 0xffffffffu32 as f64),
+        (spec::prop::CORNER_CURVE, if curve { 1.0 } else { 0.0 }),
+    ] {
+        ui.set_prop(n, p, v);
+    }
+    if gradient {
+        ui.set_prop(n, spec::prop::GRAD_DIR, spec::GradDir::ToRight as u8 as f64);
+        ui.set_prop(n, spec::prop::GRAD_FROM, 0xffffffffu32 as f64);
+        ui.set_prop(n, spec::prop::GRAD_TO, 0xff808080u32 as f64);
+    }
+    if border {
+        ui.set_prop(n, spec::prop::BG_COLOR, 0.0);
+        ui.set_prop(n, spec::prop::BORDER_COLOR, 0xffffffffu32 as f64);
+        ui.set_prop(n, spec::prop::BORDER_WIDTH, 2.0);
+    }
+    ui.insert_before(spec::ROOT_ID, n, 0);
+    ui.tick();
+    (ui, n)
+}
+fn continuous_pixel(ui: &mut Ui, x: usize, y: usize) -> u8 {
+    let words = ui.draw().words.clone();
+    let mut pixels = vec![0; 160 * 80 * 4];
+    crate::raster::render(ui, &words, &mut pixels);
+    pixels[(y * 160 + x) * 4]
+}
+#[test]
+fn continuous_corners_style_default_discrete_and_not_inherited() {
+    let mut r = style::Resolved::default();
+    assert_eq!(r.corner_curve, 0);
+    r.apply(spec::prop::CORNER_CURVE, 1);
+    assert_eq!(r.get_bits(spec::prop::CORNER_CURVE), 1);
+    r.apply(spec::prop::CORNER_CURVE, 99);
+    assert_eq!(r.corner_curve, 0);
+    assert!(!spec::is_animatable(spec::prop::CORNER_CURVE));
+    let (mut ui, n) = continuous_fixture(true, true, false, false);
+    let child = ui.create_node(spec::NodeType::View as u8);
+    ui.insert_before(n, child, 0);
+    assert_eq!(
+        style::resolve(
+            &ui.tree.slots[ui.tree.resolve(child).unwrap() as usize],
+            &ui.styles,
+            true
+        )
+        .corner_curve,
+        0
+    );
+}
+#[test]
+fn continuous_corners_fill_gradient_border_and_legacy_gating() {
+    for grad in [false, true] {
+        let (mut cont, n) = continuous_fixture(true, true, grad, false);
+        let (mut circ, _) = continuous_fixture(false, true, grad, false);
+        let (mut unsupported, _) = continuous_fixture(true, false, grad, false);
+        assert_eq!(
+            continuous_pixel(&mut cont, 5, 5),
+            0,
+            "Capsule retains rounded ends"
+        );
+        assert_eq!(continuous_pixel(&mut circ, 5, 5), 0);
+        assert_eq!(continuous_pixel(&mut unsupported, 5, 5), 0);
+        assert_eq!(cont.hit_test(66.0, 22.0), n);
+        assert_ne!(
+            cont.hit_test(113.04, 0.35),
+            n,
+            "continuous transition follows reference"
+        );
+        assert_ne!(cont.hit_test(0.5, 0.5), n);
+        assert_eq!(
+            cont.hit_test_bounds(0.5, 0.5),
+            n,
+            "touch target stays rectangular"
+        );
+        assert_eq!(continuous_pixel(&mut cont, 0, 0), 0);
+    }
+    let (mut border, n) = continuous_fixture(true, true, false, true);
+    assert!(continuous_pixel(&mut border, 66, 0) > 0);
+    assert_eq!(
+        continuous_pixel(&mut border, 66, 22),
+        0,
+        "transparent centre"
+    );
+    assert_ne!(border.hit_test(66.0, 22.0), n);
+    assert_eq!(border.hit_test(66.0, 0.5), n);
+}
+include!("continuous_reference.rs");
+#[test]
+fn continuous_corners_follow_native_bezier_reference() {
+    for &(w, h, r, x, y) in CONTINUOUS_REFERENCE {
+        let error = (crate::corner::inset(w, h, r, r, y) - (w - x)).abs();
+        assert!(
+            error < 0.003,
+            "native reference {w}x{h} r{r} at {x},{y}: error {error}"
+        );
+        for (sx, sy) in [(1.0, 1.0), (0.5, 1.3), (2.0, 0.7)] {
+            assert!(crate::corner::contains_scaled(
+                w * sx,
+                h * sy,
+                r * sx,
+                r * sy,
+                (x - 0.03) * sx,
+                y * sy
+            ));
+            assert!(!crate::corner::contains_scaled(
+                w * sx,
+                h * sy,
+                r * sx,
+                r * sy,
+                (x + 0.03) * sx,
+                y * sy
+            ));
+        }
+    }
+    assert!((crate::corner::inset(132.0, 44.0, 22.0, 22.0, 0.0) - 33.63063).abs() < 0.001);
+}
+#[test]
+fn continuous_corners_nested_clip_offscreen_and_press_scale() {
+    let (mut ui, n) = continuous_fixture(true, true, false, false);
+    ui.set_prop(n, spec::prop::OVERFLOW, spec::Overflow::Hidden as u8 as f64);
+    ui.set_prop(n, spec::prop::BG_COLOR, 0.0);
+    let child = ui.create_node(spec::NodeType::View as u8);
+    for (p, v) in [
+        (spec::prop::WIDTH, 132.0),
+        (spec::prop::HEIGHT, 44.0),
+        (spec::prop::BG_COLOR, 0xffffffffu32 as f64),
+    ] {
+        ui.set_prop(child, p, v);
+    }
+    ui.insert_before(n, child, 0);
+    ui.tick();
+    assert_eq!(continuous_pixel(&mut ui, 0, 0), 0);
+    assert!(continuous_pixel(&mut ui, 10, 10) > 200);
+    assert_ne!(ui.hit_test(0.5, 0.5), child);
+    assert_eq!(ui.hit_test(10.5, 10.5), child);
+    let words = ui.draw().words.clone();
+    assert!(words.contains(&spec::draw_op::CURVED_CLIP));
+    let before = ui.discs.entries_len_for_test();
+    for i in 0..80 {
+        ui.set_prop(n, spec::prop::TRANSLATE_X, -10.0 + (i % 3) as f64 * 0.2);
+        ui.set_prop(n, spec::prop::SCALE, 0.96);
+        ui.tick();
+        let _ = ui.draw();
+    }
+    assert!(
+        ui.discs.entries_len_for_test() <= before + 2,
+        "press scaling reuses masks"
+    );
+    // Large animated radii never populate the sprite cache.
+    ui.set_prop(n, spec::prop::SCALE, 1.0);
+    ui.set_prop(n, spec::prop::WIDTH, 150.0);
+    ui.set_prop(n, spec::prop::HEIGHT, 75.0);
+    let count = ui.discs.entries_len_for_test();
+    for r in 33..70 {
+        ui.set_prop(n, spec::prop::RADIUS, r as f64);
+        ui.tick();
+        let _ = ui.draw();
+    }
+    assert_eq!(count, ui.discs.entries_len_for_test());
+}
+
+#[test]
+fn continuous_corners_cpu_clip_matches_native_reference_at_all_densities() {
+    let reference = include_bytes!("continuous_clip_reference.bin");
+    let boundary = include_bytes!("continuous_clip_boundary.bin");
+    let mut bit = 0usize;
+    let mut skipped = 0usize;
+    for density in 1..=4 {
+        let mut ui = Ui::new_with_raster_density(density);
+        ui.set_viewport(132.0, 44.0);
+        let words = vec![
+            spec::draw_op::CURVED_CLIP,
+            0,
+            (44 << 16) | 132,
+            22f32.to_bits(),
+            22f32.to_bits(),
+            1,
+            spec::draw_op::RECT,
+            0,
+            (44 << 16) | 132,
+            0xffffffff,
+            spec::draw_op::SCISSOR_POP,
+        ];
+        let width = 132 * density as usize;
+        let height = 44 * density as usize;
+        let mut pixels = vec![0; width * height * 4];
+        crate::raster::render_scaled(&ui, &words, &mut pixels, density);
+        for y in 0..height {
+            for x in 0..width {
+                let near = boundary[bit / 8] & (1 << (bit % 8)) != 0;
+                if near {
+                    skipped += 1;
+                } else {
+                    let expected = reference[bit / 8] & (1 << (bit % 8)) != 0;
+                    assert_eq!(
+                        pixels[(y * width + x) * 4] > 0,
+                        expected,
+                        "native mask density={density} at {x},{y}"
+                    );
+                }
+                bit += 1;
+            }
+        }
+    }
+    assert_eq!(bit, 174240);
+    assert!(
+        skipped < 200,
+        "only subpixel-near-boundary points may be excluded"
+    );
+}
+#[test]
+fn continuous_corners_mask_cache_is_bounded_and_separates_curves() {
+    let (mut ui, n) = continuous_fixture(true, true, false, false);
+    let _ = ui.draw();
+    let continuous_count = ui.discs.entries_len_for_test();
+    assert_eq!(
+        continuous_count, 0,
+        "continuous AA uses the separate bounded mask cache"
+    );
+    ui.set_prop(n, spec::prop::CORNER_CURVE, 0.0);
+    let _ = ui.draw();
+    assert_eq!(ui.discs.entries_len_for_test(), continuous_count + 1);
+    ui.set_prop(n, spec::prop::CORNER_CURVE, 1.0);
+    for i in 0..100 {
+        ui.set_prop(n, spec::prop::SCALE, if i % 2 == 0 { 0.96 } else { 1.0 });
+        ui.tick();
+        let _ = ui.draw();
+    }
+    assert!(ui.discs.entries_len_for_test() <= 3);
+    // Repeated large animated shapes use the analytic path, even with shadows.
+    ui.set_prop(n, spec::prop::WIDTH, 150.0);
+    ui.set_prop(n, spec::prop::HEIGHT, 80.0);
+    ui.set_prop(n, spec::prop::SCALE, 1.0);
+    ui.set_prop(n, spec::prop::SHADOW, 2.0);
+    let before = ui.discs.entries_len_for_test();
+    for r in 33..90 {
+        ui.set_prop(n, spec::prop::RADIUS, r as f64);
+        ui.tick();
+        let _ = ui.draw();
+    }
+    assert_eq!(before, ui.discs.entries_len_for_test());
+}
+#[test]
+fn continuous_corners_nonuniform_scale_and_nested_offscreen_clips() {
+    let (mut ui, n) = continuous_fixture(true, true, true, false);
+    ui.set_prop(n, spec::prop::SCALE_X, 0.5);
+    ui.set_prop(n, spec::prop::SCALE_Y, 1.0);
+    ui.set_prop(n, spec::prop::ORIGIN_X, -0.5);
+    ui.set_prop(n, spec::prop::ORIGIN_Y, -0.5);
+    // Scaled corner radii are 11x22, and the continuous contour follows the same affine.
+    assert!(continuous_pixel(&mut ui, 25, 22) > 150);
+    assert_eq!(continuous_pixel(&mut ui, 0, 0), 0);
+    ui.set_prop(n, spec::prop::OVERFLOW, spec::Overflow::Hidden as u8 as f64);
+    ui.set_prop(n, spec::prop::TRANSLATE_X, -4.0);
+    let child = ui.create_node(spec::NodeType::View as u8);
+    for (p, v) in [
+        (spec::prop::WIDTH, 132.0),
+        (spec::prop::HEIGHT, 44.0),
+        (spec::prop::RADIUS, 18.0),
+        (spec::prop::CORNER_CURVE, 1.0),
+        (spec::prop::OVERFLOW, spec::Overflow::Hidden as u8 as f64),
+    ] {
+        ui.set_prop(child, p, v);
+    }
+    let leaf = ui.create_node(spec::NodeType::View as u8);
+    for (p, v) in [
+        (spec::prop::WIDTH, 132.0),
+        (spec::prop::HEIGHT, 44.0),
+        (spec::prop::BG_COLOR, 0xffffffffu32 as f64),
+    ] {
+        ui.set_prop(leaf, p, v);
+    }
+    ui.insert_before(n, child, 0);
+    ui.insert_before(child, leaf, 0);
+    ui.tick();
+    let words = ui.draw().words.clone();
+    let clips = words
+        .windows(6)
+        .filter(|w| w[0] == spec::draw_op::CURVED_CLIP && w[5] == 1)
+        .count();
+    assert_eq!(clips, 2);
+    assert_ne!(ui.hit_test(0.5, 0.5), leaf);
+    assert_eq!(ui.hit_test(20.0, 22.0), leaf);
+    assert!(continuous_pixel(&mut ui, 20, 22) > 200);
+}
+
+#[test]
+fn continuous_flat_fill_matches_native_density_two_antialiasing() {
+    let mut ui = Ui::new_with_raster_density(2);
+    ui.set_viewport(132.0, 44.0);
+    ui.set_continuous_corners_supported(true);
+    let n = ui.create_node(spec::NodeType::View as u8);
+    for (p, v) in [
+        (spec::prop::WIDTH, 132.0),
+        (spec::prop::HEIGHT, 44.0),
+        (spec::prop::RADIUS, 22.0),
+        (spec::prop::CORNER_CURVE, 1.0),
+        (spec::prop::BG_COLOR, 0xffffffffu32 as f64),
+    ] {
+        ui.set_prop(n, p, v);
+    }
+    ui.insert_before(spec::ROOT_ID, n, 0);
+    ui.tick();
+    let words = ui.draw().words.clone();
+    let mut pixels = vec![0; 264 * 88 * 4];
+    crate::raster::render_scaled(&ui, &words, &mut pixels, 2);
+    let reference = include_bytes!("continuous_aa_reference.bin");
+    let mut max_error = 0i16;
+    for (i, &alpha) in reference.iter().enumerate() {
+        max_error = max_error.max((pixels[i * 4] as i16 - alpha as i16).abs());
+    }
+    assert!(
+        max_error <= 32,
+        "physical-pixel AA deviation from native cubic fill: {max_error}/255"
+    );
+    assert!(ui.discs.mask_entries_for_test() > 0);
+}
+
+#[test]
+fn continuous_mask_lru_keeps_current_frame_resources_valid_and_memory_bounded() {
+    let mut ui = Ui::new();
+    ui.set_viewport(240.0, 240.0);
+    ui.set_continuous_corners_supported(true);
+    let mut nodes = Vec::new();
+    for i in 0..12 {
+        let n = ui.create_node(spec::NodeType::View as u8);
+        for (p, v) in [
+            (spec::prop::POS_TYPE, spec::PosType::Absolute as u8 as f64),
+            (spec::prop::INSET_L, 0.0),
+            (spec::prop::INSET_T, (i * 18) as f64),
+            (spec::prop::WIDTH, (100 + i * 2) as f64),
+            (spec::prop::HEIGHT, (12 + i % 3) as f64),
+            (spec::prop::RADIUS, 6.0),
+            (spec::prop::CORNER_CURVE, 1.0),
+            (spec::prop::BG_COLOR, 0xff00ff00u32 as f64),
+        ] {
+            ui.set_prop(n, p, v);
+        }
+        ui.insert_before(spec::ROOT_ID, n, 0);
+        nodes.push(n);
+    }
+    for frame in 0..30 {
+        for (i, &n) in nodes.iter().enumerate() {
+            ui.set_prop(n, spec::prop::WIDTH, (100 + i * 2 + frame % 7) as f64);
+        }
+        ui.tick();
+        let words = ui.draw().words.clone();
+        validate_drawlist(&words);
+        let mut pixels = vec![0; 240 * 240 * 4];
+        crate::raster::render(&ui, &words, &mut pixels);
+        for i in 0..12 {
+            assert_eq!(
+                pixels[((i * 18 + 6) * 240 + 40) * 4 + 1],
+                255,
+                "frame {frame}, shape {i} lost a live mask"
+            );
+        }
+        assert!(ui.discs.mask_entries_for_test() <= 8);
+        assert!(ui.textures.iter().filter(|s| s.tex.is_some()).count() <= 8);
+    }
 }
