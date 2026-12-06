@@ -195,6 +195,15 @@ pub(crate) fn tex_alloc(slots: &mut Vec<TexSlot>, free: &mut Vec<u32>, tex: Text
     make_tex_handle(s.gen, slot)
 }
 
+/// Release a texture slot owned by internal render caches (`DiscCache`).
+pub(crate) fn tex_free_handle(slots: &mut [TexSlot], free: &mut Vec<u32>, handle: i32) {
+    let Some(slot) = tex_resolve(slots, handle) else { return };
+    let s = &mut slots[slot as usize];
+    s.tex = None;
+    s.gen = ((s.gen as u32 + 1) & TEX_GEN_MASK) as u16;
+    free.push(slot);
+}
+
 /// Copy `byte_len` bytes of `src` (caller guarantees `src.len() >= byte_len`)
 /// into a fresh 16-byte-aligned `u128` backing store.
 fn copy_aligned(src: &[u8], byte_len: usize) -> Vec<u128> {

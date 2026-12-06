@@ -5173,3 +5173,132 @@ fn font_requirement_revision_changes_only_for_relevant_tree_and_style_state() {
     assert_ne!(ui.font_requirement_revision(), styled);
     assert_eq!(ui.required_font_slots(), vec![7]);
 }
+
+#[test]
+fn high_dpi_transparent_rounded_border_uses_ring_textures_and_preserves_bottom_edge() {
+    let mut ui = Ui::new_with_raster_density(2);
+    ui.set_viewport(233.0, 233.0);
+    let border = abgr(44, 49, 53, 255);
+    let n = ui.create_node(0);
+    ui.set_prop(n, spec::prop::POS_TYPE, spec::PosType::Absolute as u32 as f64);
+    ui.set_prop(n, spec::prop::INSET_L, 18.0);
+    ui.set_prop(n, spec::prop::INSET_T, 32.114);
+    ui.set_prop(n, spec::prop::WIDTH, 197.0);
+    ui.set_prop(n, spec::prop::HEIGHT, 56.0);
+    ui.set_prop(n, spec::prop::RADIUS, 30.0);
+    ui.set_prop(n, spec::prop::BORDER_WIDTH, 1.0);
+    ui.set_prop(n, spec::prop::BORDER_COLOR, border as f64);
+    ui.insert_before(spec::ROOT_ID, n, 0);
+    ui.tick();
+
+    let words = ui.draw().words.clone();
+    let counts = validate_drawlist(&words);
+    assert_eq!(counts[spec::draw_op::TEX_QUAD as usize], 4, "4 AA ring corner quads");
+    assert!(
+        counts[spec::draw_op::RECT as usize] <= 4,
+        "straight edges only, not per-row scanlines"
+    );
+
+    let mut fb = vec![0u8; 466 * 466 * 4];
+    crate::raster::render_scaled_argb(&ui, &words, &mut fb, 2);
+    let px = |x: usize, y: usize| {
+        let o = (y * 466 + x) * 4;
+        [fb[o], fb[o + 1], fb[o + 2], fb[o + 3]]
+    };
+    // Top border at y=64..65 and bottom border at y=174..175 must match symmetrically.
+    assert_eq!(px(233, 64), px(233, 174));
+    assert_eq!(px(233, 65), px(233, 175));
+    assert!(px(233, 174)[1] > 30, "bottom edge must not be clipped");
+    // Interior stays transparent/empty (BGRA = [0, 0, 0, 255]).
+    assert_eq!([px(233, 120)[0], px(233, 120)[1], px(233, 120)[2]], [0, 0, 0]);
+    // Corner has sub-logical-pixel 2x physical AA (not identical 2x2 blocks everywhere).
+    let mut subpixel_diffs = 0usize;
+    for ly in 32..60 {
+        for lx in 18..46 {
+            let p00 = px(lx * 2, ly * 2);
+            let p10 = px(lx * 2 + 1, ly * 2);
+            let p01 = px(lx * 2, ly * 2 + 1);
+            let p11 = px(lx * 2 + 1, ly * 2 + 1);
+            if p00 != p10 || p00 != p01 || p00 != p11 {
+                subpixel_diffs += 1;
+            }
+        }
+    }
+    assert!(subpixel_diffs > 10, "expected 2x physical AA on rounded border corners");
+}
+
+#[test]
+fn density_one_transparent_rounded_border_fractional_y_keeps_bottom_edge() {
+    let mut ui = Ui::new();
+    let white = abgr(255, 255, 255, 255);
+    let n = ui.create_node(0);
+    ui.set_prop(n, spec::prop::POS_TYPE, spec::PosType::Absolute as u32 as f64);
+    ui.set_prop(n, spec::prop::INSET_L, 10.0);
+    ui.set_prop(n, spec::prop::INSET_T, 10.12);
+    ui.set_prop(n, spec::prop::WIDTH, 40.0);
+    ui.set_prop(n, spec::prop::HEIGHT, 20.0);
+    ui.set_prop(n, spec::prop::RADIUS, 6.0);
+    ui.set_prop(n, spec::prop::BORDER_WIDTH, 1.0);
+    ui.set_prop(n, spec::prop::BORDER_COLOR, white as f64);
+    ui.insert_before(spec::ROOT_ID, n, 0);
+    ui.tick();
+
+    let words = ui.draw().words.clone();
+    let mut fb = vec![0u8; (spec::SCREEN_W * spec::SCREEN_H * 4) as usize];
+    crate::raster::render_scaled_argb(&ui, &words, &mut fb, 1);
+    let top = fb[(10 * spec::SCREEN_W as usize + 30) * 4 + 1];
+    let bottom = fb[(29 * spec::SCREEN_W as usize + 30) * 4 + 1];
+    assert!(top > 200, "top border should be bright, got {top}");
+    assert!(bottom > 200, "bottom border must not be dropped at fractional y, got {bottom}");
+}
+
+#[test]
+fn high_dpi_arc_uses_cached_aa_texture_quad() {
+    let mut ui = Ui::new_with_raster_density(2);
+    ui.set_viewport(233.0, 233.0);
+    let white = abgr(255, 255, 255, 255);
+    let n = ui.create_node(0);
+    ui.set_prop(n, spec::prop::POS_TYPE, spec::PosType::Absolute as u32 as f64);
+    ui.set_prop(n, spec::prop::INSET_L, 3.0);
+    ui.set_prop(n, spec::prop::INSET_T, 3.0);
+    ui.set_prop(n, spec::prop::WIDTH, 227.0);
+    ui.set_prop(n, spec::prop::HEIGHT, 227.0);
+    ui.set_prop(n, spec::prop::ARC_START, 34.0);
+    ui.set_prop(n, spec::prop::ARC_SWEEP, 35.0);
+    ui.set_prop(n, spec::prop::ARC_WIDTH, 29.0);
+    ui.set_prop(n, spec::prop::BG_COLOR, white as f64);
+    ui.insert_before(spec::ROOT_ID, n, 0);
+    ui.tick();
+
+    let words = ui.draw().words.clone();
+    let counts = validate_drawlist(&words);
+    assert_eq!(counts[spec::draw_op::TEX_QUAD as usize], 1, "arc should render as 1 AA TEX_QUAD");
+    assert_eq!(counts[spec::draw_op::RECT as usize], 0, "arc should not emit 1x logical RECT spans");
+
+    let mut fb = vec![0u8; 466 * 466 * 4];
+    crate::raster::render_scaled_argb(&ui, &words, &mut fb, 2);
+    let lit = fb.chunks_exact(4).filter(|p| p[1] > 0 || p[2] > 0 || p[3] > 0).count();
+    assert!(lit > 1000, "arc pixels should be drawn, got {lit}");
+}
+
+#[test]
+fn high_dpi_large_radius_rounded_box_uses_disc_texture() {
+    let mut ui = Ui::new_with_raster_density(2);
+    ui.set_viewport(233.0, 233.0);
+    let fill = abgr(28, 31, 33, 255);
+    let n = ui.create_node(0);
+    ui.set_prop(n, spec::prop::POS_TYPE, spec::PosType::Absolute as u32 as f64);
+    ui.set_prop(n, spec::prop::INSET_L, 20.0);
+    ui.set_prop(n, spec::prop::INSET_T, 20.0);
+    ui.set_prop(n, spec::prop::WIDTH, 120.0);
+    ui.set_prop(n, spec::prop::HEIGHT, 120.0);
+    ui.set_prop(n, spec::prop::RADIUS, 47.0);
+    ui.set_prop(n, spec::prop::BG_COLOR, fill as f64);
+    ui.insert_before(spec::ROOT_ID, n, 0);
+    ui.tick();
+
+    let words = ui.draw().words.clone();
+    let counts = validate_drawlist(&words);
+    assert_eq!(counts[spec::draw_op::TEX_QUAD as usize], 4, "r=47 box should use 4 AA disc corners");
+    assert!(counts[spec::draw_op::RECT as usize] <= 3, "no 1x scanline RECT fallback");
+}

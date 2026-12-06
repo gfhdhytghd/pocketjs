@@ -489,21 +489,42 @@ fn fill_color_at(
 
 // ---- the walker ------------------------------------------------------------------
 
-/// Baked antialiased disc sprites keyed by integer radius — rounded corners
-/// render as four O(1) corner TEX_QUADs + three RECTs instead of per-row
-/// coverage spans (the spans measured ~7 ms/frame of CPU on real PSP
-/// hardware for rounded-heavy screens).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArcCacheKey {
+    outer_q: u32,
+    width_q: u32,
+    a0_q: i32,
+    asweep_q: u32,
+    local_cx_q: i32,
+    local_cy_q: i32,
+    bw_l: u32,
+    bh_l: u32,
+}
+
+const MAX_DISC_ENTRIES: usize = 32;
+const MAX_RING_ENTRIES: usize = 24;
+const MAX_ARC_ENTRIES: usize = 16;
+
+/// Baked antialiased disc, hollow ring, and arc sprites — rounded corners and
+/// arcs render as O(1) density-scaled TEX_QUADs instead of 1x logical RECT
+/// spans.
 pub struct DiscCache {
     /// (logical radius px, generation-tagged texture handle). Handles re-validate
     /// through `tex_resolve` on every use: `free_texture` is allowed to free
     /// a disc slot (JS misuse), which simply goes stale here and re-bakes.
     entries: Vec<(u32, i32)>,
+    /// ((logical radius px, raster border width px), handle) for hollow rounded borders.
+    rings: Vec<((u32, u32), i32)>,
+    /// (arc geometry key, handle, tex_w, tex_h) for high-DPI antialiased arcs.
+    arcs: Vec<(ArcCacheKey, i32, u32, u32)>,
 }
 
 impl DiscCache {
     pub const fn new() -> DiscCache {
         DiscCache {
             entries: Vec::new(),
+            rings: Vec::new(),
+            arcs: Vec::new(),
         }
     }
 }
@@ -512,6 +533,41 @@ impl Default for DiscCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn alloc_coverage_texture(
+    textures: &mut Vec<crate::TexSlot>,
+    tex_free: &mut Vec<u32>,
+    px: &[u8],
+    w: u32,
+    h: u32,
+) -> Option<i32> {
+    let byte_len = px.len();
+    let mut chunks = alloc::vec![0u128; byte_len.div_ceil(16)];
+    unsafe {
+        core::ptr::copy_nonoverlapping(px.as_ptr(), chunks.as_mut_ptr() as *mut u8, byte_len);
+    }
+    let handle = crate::tex_alloc(
+        textures,
+        tex_free,
+        crate::Texture {
+            data: chunks,
+            byte_len,
+            w,
+            h,
+            psm: spec::psm::PSM_8888,
+            palette: None,
+            // Linear: GL hosts sample the AA coverage smoothly under the
+            // fixed-function interpolators' sub-texel drift (SGX-class ES1.1
+            // parts turn NEAREST drift into staircased corners); at exact
+            // 1:1 texel alignment — every density-1 software raster — linear
+            // collapses to the nearest texel, so golden-pinned output is
+            // byte-identical.
+            linear: true,
+            revision: 0,
+        },
+    );
+    if handle < 0 { None } else { Some(handle) }
 }
 
 /// Get (or bake + upload) the AA disc texture for logical `r_px`. The disc is
@@ -532,13 +588,18 @@ fn disc_texture(
     if dim > spec::TEX_MAX_DIM {
         return None;
     }
-    if let Some(&(_, handle)) = cache.entries.iter().find(|&&(r, _)| r == r_px) {
+    if let Some(pos) = cache.entries.iter().position(|&(r, _)| r == r_px) {
+        let (_, handle) = cache.entries[pos];
         // Re-validate: a freed disc slot (free_texture on our handle) goes
         // stale here; drop the entry and re-bake below.
         if crate::tex_resolve(textures, handle).is_some() {
+            if pos + 1 != cache.entries.len() {
+                let entry = cache.entries.remove(pos);
+                cache.entries.push(entry);
+            }
             return Some((handle as u32, dim));
         }
-        cache.entries.retain(|&(r, _)| r != r_px);
+        cache.entries.remove(pos);
     }
     let byte_len = (dim * dim * 4) as usize;
     let mut px = alloc::vec![0u8; byte_len];
@@ -574,35 +635,191 @@ fn disc_texture(
             }
         }
     }
-    let mut chunks = alloc::vec![0u128; byte_len.div_ceil(16)];
-    unsafe {
-        core::ptr::copy_nonoverlapping(px.as_ptr(), chunks.as_mut_ptr() as *mut u8, byte_len);
+    if cache.entries.len() >= MAX_DISC_ENTRIES {
+        let (_, old) = cache.entries.remove(0);
+        crate::tex_free_handle(textures, tex_free, old);
     }
-    let handle = crate::tex_alloc(
-        textures,
-        tex_free,
-        crate::Texture {
-            data: chunks,
-            byte_len,
-            w: dim,
-            h: dim,
-            psm: spec::psm::PSM_8888,
-            palette: None,
-            // Linear: GL hosts sample the AA coverage smoothly under the
-            // fixed-function interpolators' sub-texel drift (SGX-class ES1.1
-            // parts turn NEAREST drift into staircased corners); at exact
-            // 1:1 texel alignment — every density-1 software raster — linear
-            // collapses to the nearest texel, so golden-pinned output is
-            // byte-identical.
-            linear: true,
-            revision: 0,
-        },
-    );
-    if handle < 0 {
-        return None;
-    }
+    let handle = alloc_coverage_texture(textures, tex_free, &px, dim, dim)?;
     cache.entries.push((r_px, handle));
     Some((handle as u32, dim))
+}
+
+/// Get (or bake + upload) a density-scaled hollow circular ring texture for
+/// rounded borders (`r_px` logical radius, `bw_raster` physical border width).
+/// Supersampled 4x4 with white RGB + coverage alpha so linear filtering never
+/// produces dark fringes.
+fn ring_texture(
+    cache: &mut DiscCache,
+    textures: &mut Vec<crate::TexSlot>,
+    tex_free: &mut Vec<u32>,
+    r_px: u32,
+    bw_raster: u32,
+    raster_density: u32,
+) -> Option<(u32, u32)> {
+    let raster_radius = r_px.checked_mul(raster_density)?;
+    let size = 2u32.checked_mul(raster_radius)?;
+    let dim = pow2_at_least(size);
+    if dim > spec::TEX_MAX_DIM || bw_raster == 0 {
+        return None;
+    }
+    let key = (r_px, bw_raster);
+    if let Some(pos) = cache.rings.iter().position(|&(k, _)| k == key) {
+        let (_, handle) = cache.rings[pos];
+        if crate::tex_resolve(textures, handle).is_some() {
+            if pos + 1 != cache.rings.len() {
+                let entry = cache.rings.remove(pos);
+                cache.rings.push(entry);
+            }
+            return Some((handle as u32, dim));
+        }
+        cache.rings.remove(pos);
+    }
+    let byte_len = (dim * dim * 4) as usize;
+    let mut px = alloc::vec![0u8; byte_len];
+    let mut i = 0;
+    while i < byte_len {
+        px[i] = 255;
+        px[i + 1] = 255;
+        px[i + 2] = 255;
+        i += 4;
+    }
+    let c = raster_radius as f32;
+    let r_out2 = c * c;
+    let r_in = (c - bw_raster as f32).max(0.0);
+    let r_in2 = r_in * r_in;
+    for y in 0..size {
+        for x in 0..size {
+            let mut covered = 0u32;
+            for sy in 0..4u32 {
+                for sx in 0..4u32 {
+                    let fx = x as f32 + (sx as f32 + 0.5) / 4.0;
+                    let fy = y as f32 + (sy as f32 + 0.5) / 4.0;
+                    let dx = fx - c;
+                    let dy = fy - c;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= r_out2 && (r_in <= 0.0 || d2 >= r_in2) {
+                        covered += 1;
+                    }
+                }
+            }
+            if covered > 0 {
+                let o = ((y * dim + x) * 4) as usize;
+                px[o + 3] = ((covered * 255 + 8) / 16) as u8;
+            }
+        }
+    }
+    if cache.rings.len() >= MAX_RING_ENTRIES {
+        let (_, old) = cache.rings.remove(0);
+        crate::tex_free_handle(textures, tex_free, old);
+    }
+    let handle = alloc_coverage_texture(textures, tex_free, &px, dim, dim)?;
+    cache.rings.push((key, handle));
+    Some((handle as u32, dim))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arc_texture<F: Fn(f32, f32) -> bool>(
+    cache: &mut DiscCache,
+    textures: &mut Vec<crate::TexSlot>,
+    tex_free: &mut Vec<u32>,
+    key: ArcCacheKey,
+    raster_density: u32,
+    local_cx: f32,
+    local_cy: f32,
+    ring_in2: f32,
+    ring_out: f32,
+    ring_out2: f32,
+    covered: F,
+) -> Option<(u32, u32, u32)> {
+    let rw = key.bw_l.checked_mul(raster_density)?;
+    let rh = key.bh_l.checked_mul(raster_density)?;
+    let tex_w = pow2_at_least(rw);
+    let tex_h = pow2_at_least(rh);
+    if rw == 0 || rh == 0 || tex_w > spec::TEX_MAX_DIM || tex_h > spec::TEX_MAX_DIM {
+        return None;
+    }
+    if let Some(pos) = cache.arcs.iter().position(|&(k, _, _, _)| k == key) {
+        let (_, handle, tw, th) = cache.arcs[pos];
+        if crate::tex_resolve(textures, handle).is_some() {
+            if pos + 1 != cache.arcs.len() {
+                let entry = cache.arcs.remove(pos);
+                cache.arcs.push(entry);
+            }
+            return Some((handle as u32, tw, th));
+        }
+        cache.arcs.remove(pos);
+    }
+    let byte_len = (tex_w * tex_h * 4) as usize;
+    let mut px = alloc::vec![0u8; byte_len];
+    let mut i = 0;
+    while i < byte_len {
+        px[i] = 255;
+        px[i + 1] = 255;
+        px[i + 2] = 255;
+        i += 4;
+    }
+    let inv_d = 1.0 / raster_density as f32;
+    let sub_step = 0.25 * inv_d;
+    let sub_offs = [
+        0.5 * sub_step,
+        1.5 * sub_step,
+        2.5 * sub_step,
+        3.5 * sub_step,
+    ];
+    for ry in 0..rh {
+        let dy_mid = (ry as f32 + 0.5) * inv_d - local_cy;
+        let dy2 = dy_mid * dy_mid;
+        if dy2 > ring_out2 + ring_out + 2.0 {
+            continue;
+        }
+        let half_span = sqrtf((ring_out2 - dy2).max(0.0)) + 2.0;
+        let rx0 = (floorf((local_cx - half_span) * raster_density as f32) as i32).max(0) as u32;
+        let rx1 = (ceilf((local_cx + half_span) * raster_density as f32) as i32)
+            .clamp(0, rw as i32) as u32;
+        let hole_span = if dy2 < ring_in2 {
+            sqrtf(ring_in2 - dy2) - 2.0
+        } else {
+            -1.0
+        };
+        let (hole_x0, hole_x1) = if hole_span > 1.0 {
+            (
+                (floorf((local_cx - hole_span) * raster_density as f32) as i32).max(0) as u32,
+                (ceilf((local_cx + hole_span) * raster_density as f32) as i32).max(0) as u32,
+            )
+        } else {
+            (u32::MAX, 0)
+        };
+        let base_y = ry as f32 * inv_d;
+        let mut rx = rx0;
+        while rx < rx1 {
+            if rx >= hole_x0 && rx < hole_x1 {
+                rx = hole_x1;
+                continue;
+            }
+            let base_x = rx as f32 * inv_d;
+            let mut cov = 0u32;
+            for &oy in &sub_offs {
+                let sy = base_y + oy;
+                for &ox in &sub_offs {
+                    if covered(base_x + ox, sy) {
+                        cov += 1;
+                    }
+                }
+            }
+            if cov > 0 {
+                let o = ((ry * tex_w + rx) * 4) as usize;
+                px[o + 3] = ((cov * 255 + 8) / 16) as u8;
+            }
+            rx += 1;
+        }
+    }
+    if cache.arcs.len() >= MAX_ARC_ENTRIES {
+        let (_, old, _, _) = cache.arcs.remove(0);
+        crate::tex_free_handle(textures, tex_free, old);
+    }
+    let handle = alloc_coverage_texture(textures, tex_free, &px, tex_w, tex_h)?;
+    cache.arcs.push((key, handle, tex_w, tex_h));
+    Some((handle as u32, tex_w, tex_h))
 }
 
 #[inline]
@@ -1837,7 +2054,7 @@ impl<'a> Walker<'a> {
     /// alpha-covered RECT runs — deterministic 2x2 supersampled coverage.
     /// Axis-aligned worlds only; rotation belongs in arcStart.
     fn emit_arc(
-        &self,
+        &mut self,
         dl: &mut DrawList,
         world: &Affine,
         w: f32,
@@ -1881,6 +2098,123 @@ impl<'a> Walker<'a> {
         let cap0 = (cx + svx * rmid, cy + svy * rmid);
         let cap1 = (cx + evx * rmid, cy + evy * rmid);
         let half2 = half * half;
+
+        if self.raster_density > 1 {
+            // Compute the arc's tight geometric bounding box relative to (cx, cy)
+            // so partial arcs (e.g. a 35-degree volume arc on a 233dp round screen)
+            // bake into a small high-DPI texture instead of a full-circle texture.
+            let (min_dx, max_dx, min_dy, max_dy) = if full {
+                (-outer, outer, -outer, outer)
+            } else {
+                let s0x = svx * rmid;
+                let s0y = svy * rmid;
+                let e0x = evx * rmid;
+                let e0y = evy * rmid;
+                let mut min_x = (s0x - half).min(e0x - half);
+                let mut max_x = (s0x + half).max(e0x + half);
+                let mut min_y = (s0y - half).min(e0y - half);
+                let mut max_y = (s0y + half).max(e0y + half);
+                let a0_norm = a0.rem_euclid(360.0);
+                let contains_deg = |deg: f32| (deg - a0_norm).rem_euclid(360.0) <= asweep + 1e-4;
+                if contains_deg(0.0) {
+                    min_y = min_y.min(-outer);
+                }
+                if contains_deg(90.0) {
+                    max_x = max_x.max(outer);
+                }
+                if contains_deg(180.0) {
+                    max_y = max_y.max(outer);
+                }
+                if contains_deg(270.0) {
+                    min_x = min_x.min(-outer);
+                }
+                (min_x, max_x, min_y, max_y)
+            };
+            let bx0 = floorf(cx + min_dx - 1.0);
+            let by0 = floorf(cy + min_dy - 1.0);
+            let bx1 = ceilf(cx + max_dx + 1.0);
+            let by1 = ceilf(cy + max_dy + 1.0);
+            if bx1 > bx0 && by1 > by0 {
+                let bw_l = (bx1 - bx0) as u32;
+                let bh_l = (by1 - by0) as u32;
+                let local_cx = cx - bx0;
+                let local_cy = cy - by0;
+                let local_cap0 = (local_cx + svx * rmid, local_cy + svy * rmid);
+                let local_cap1 = (local_cx + evx * rmid, local_cy + evy * rmid);
+                let a0_norm = a0.rem_euclid(360.0);
+                let key = ArcCacheKey {
+                    outer_q: roundf(outer * 16.0).max(0.0) as u32,
+                    width_q: roundf(width * 16.0).max(0.0) as u32,
+                    a0_q: roundf(a0_norm * 16.0) as i32,
+                    asweep_q: roundf(asweep * 16.0).max(0.0) as u32,
+                    local_cx_q: roundf(local_cx * 16.0) as i32,
+                    local_cy_q: roundf(local_cy * 16.0) as i32,
+                    bw_l,
+                    bh_l,
+                };
+                let local_covered = |px: f32, py: f32| -> bool {
+                    let dx = px - local_cx;
+                    let dy = py - local_cy;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= ring_in2 && d2 <= ring_out2 {
+                        let in_angle = full || {
+                            let cross_s = svx * dy - svy * dx;
+                            let cross_e = evx * dy - evy * dx;
+                            if major {
+                                cross_s >= 0.0 || cross_e <= 0.0
+                            } else {
+                                cross_s >= 0.0 && cross_e <= 0.0
+                            }
+                        };
+                        if in_angle {
+                            return true;
+                        }
+                    }
+                    if full {
+                        return false;
+                    }
+                    let d0x = px - local_cap0.0;
+                    let d0y = py - local_cap0.1;
+                    if d0x * d0x + d0y * d0y <= half2 {
+                        return true;
+                    }
+                    let d1x = px - local_cap1.0;
+                    let d1y = py - local_cap1.1;
+                    d1x * d1x + d1y * d1y <= half2
+                };
+                if let Some((tex, tex_w, tex_h)) = arc_texture(
+                    self.discs,
+                    self.textures,
+                    self.tex_free,
+                    key,
+                    self.raster_density,
+                    local_cx,
+                    local_cy,
+                    ring_in2,
+                    ring_out,
+                    ring_out2,
+                    local_covered,
+                ) {
+                    let du = (bw_l * self.raster_density) as f32 / tex_w as f32;
+                    let dv = (bh_l * self.raster_density) as f32 / tex_h as f32;
+                    self.emit_clipped_tex_quad(
+                        dl,
+                        tex,
+                        bx0,
+                        by0,
+                        bw_l as f32,
+                        bh_l as f32,
+                        0.0,
+                        0.0,
+                        du,
+                        dv,
+                        color,
+                        clip,
+                    );
+                    return;
+                }
+            }
+        }
 
         let x0 = floorf(clampf(cx - outer, clip.x0, clip.x1)) as i32;
         let x1 = ceilf(clampf(cx + outer, clip.x0, clip.x1)) as i32;
@@ -2193,6 +2527,56 @@ impl<'a> Walker<'a> {
         self.emit_box(dl, &Affine::IDENTITY, x0, y0, x1, y1, fill, clip);
     }
 
+    /// One clipped textured quad with UVs re-interpolated over the visible slice.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_clipped_tex_quad(
+        &self,
+        dl: &mut DrawList,
+        tex: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        u0: f32,
+        v0: f32,
+        du: f32,
+        dv: f32,
+        color: u32,
+        clip: &Clip,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let c = Clip {
+            x0: x.max(clip.x0),
+            y0: y.max(clip.y0),
+            x1: (x + w).min(clip.x1),
+            y1: (y + h).min(clip.y1),
+        };
+        // Round shared endpoints, not start and extent independently:
+        // round(6.5) + round(6.5) would extend a 13px box to 14px.
+        let qx0 = roundf(c.x0);
+        let qy0 = roundf(c.y0);
+        let qx1 = roundf(c.x1);
+        let qy1 = roundf(c.y1);
+        if c.is_empty() || qx1 <= qx0 || qy1 <= qy0 {
+            return;
+        }
+        let cu0 = u0 + (c.x0 - x) / w * du;
+        let cu1 = u0 + (c.x1 - x) / w * du;
+        let cv0 = v0 + (c.y0 - y) / h * dv;
+        let cv1 = v0 + (c.y1 - y) / h * dv;
+        dl.words.push(spec::draw_op::TEX_QUAD);
+        dl.words.push(tex);
+        dl.words.push(xy_word(qx0, qy0));
+        dl.words.push(wh_word(qx1 - qx0, qy1 - qy0));
+        dl.words.push(cu0.to_bits());
+        dl.words.push(cv0.to_bits());
+        dl.words.push(cu1.to_bits());
+        dl.words.push(cv1.to_bits());
+        dl.words.push(color);
+    }
+
     /// One rounded-corner sprite: an r x r quadrant of the baked disc,
     /// clipped, with UVs re-interpolated over the visible part.
     #[allow(clippy::too_many_arguments)]
@@ -2209,35 +2593,7 @@ impl<'a> Walker<'a> {
         color: u32,
         clip: &Clip,
     ) {
-        let c = Clip {
-            x0: x.max(clip.x0),
-            y0: y.max(clip.y0),
-            x1: (x + r).min(clip.x1),
-            y1: (y + r).min(clip.y1),
-        };
-        // A clamped corner can be half a logical pixel wide (odd-sized
-        // circles/capsules). Round shared endpoints, not start and extent
-        // independently: round(6.5) + round(6.5) would extend a 13px box to 14px.
-        let qx0 = roundf(c.x0);
-        let qy0 = roundf(c.y0);
-        let qx1 = roundf(c.x1);
-        let qy1 = roundf(c.y1);
-        if c.is_empty() || qx1 <= qx0 || qy1 <= qy0 {
-            return;
-        }
-        let cu0 = u0 + (c.x0 - x) / r * du;
-        let cu1 = u0 + (c.x1 - x) / r * du;
-        let cv0 = v0 + (c.y0 - y) / r * du;
-        let cv1 = v0 + (c.y1 - y) / r * du;
-        dl.words.push(spec::draw_op::TEX_QUAD);
-        dl.words.push(tex);
-        dl.words.push(xy_word(qx0, qy0));
-        dl.words.push(wh_word(qx1 - qx0, qy1 - qy0));
-        dl.words.push(cu0.to_bits());
-        dl.words.push(cv0.to_bits());
-        dl.words.push(cu1.to_bits());
-        dl.words.push(cv1.to_bits());
-        dl.words.push(color);
+        self.emit_clipped_tex_quad(dl, tex, x, y, r, r, u0, v0, du, du, color, clip);
     }
 
     fn rounded_interval_at_row(
@@ -2439,6 +2795,79 @@ impl<'a> Walker<'a> {
             return;
         }
 
+        if self.raster_density > 1 {
+            if let Fill::Flat(color) = fill {
+                let r_px = roundf(r).max(1.0) as u32;
+                let bw_raster = roundf(bw * self.raster_density as f32).max(1.0) as u32;
+                let max_r = spec::TEX_MAX_DIM / (2 * self.raster_density);
+                if r_px <= max_r {
+                    if let Some((tex, dim)) = ring_texture(
+                        self.discs,
+                        self.textures,
+                        self.tex_free,
+                        r_px,
+                        bw_raster,
+                        self.raster_density,
+                    ) {
+                        let qx0 = roundf(sx0);
+                        let qy0 = roundf(sy0);
+                        let qx1 = roundf(sx1);
+                        let qy1 = roundf(sy1);
+                        let rf = (r_px as f32).min((qx1 - qx0) * 0.5).min((qy1 - qy0) * 0.5);
+                        let du = (r_px * self.raster_density) as f32 / dim as f32;
+                        let corners = [
+                            (qx0, qy0, 0.0, 0.0),         // TL
+                            (qx1 - rf, qy0, du, 0.0),     // TR
+                            (qx0, qy1 - rf, 0.0, du),     // BL
+                            (qx1 - rf, qy1 - rf, du, du), // BR
+                        ];
+                        for &(cx, cy, u0, v0) in corners.iter() {
+                            self.emit_corner_quad(dl, tex, cx, cy, rf, u0, v0, du, color, clip);
+                        }
+                        let inner_left = roundf(qx0 + rf);
+                        let inner_right = roundf(qx1 - rf);
+                        let inner_top = roundf(qy0 + rf);
+                        let inner_bottom = roundf(qy1 - rf);
+                        if bw_raster % self.raster_density == 0 {
+                            let bw_f = (bw_raster / self.raster_density) as f32;
+                            let bw_h = bw_f.min((qy1 - qy0) * 0.5);
+                            let bw_w = bw_f.min((qx1 - qx0) * 0.5);
+                            let mid = Fill::Flat(color);
+                            self.emit_screen_rect(dl, inner_left, qy0, inner_right, qy0 + bw_h, mid, clip);
+                            self.emit_screen_rect(dl, inner_left, qy1 - bw_h, inner_right, qy1, mid, clip);
+                            self.emit_screen_rect(dl, qx0, inner_top, qx0 + bw_w, inner_bottom, mid, clip);
+                            self.emit_screen_rect(dl, qx1 - bw_w, inner_top, qx1, inner_bottom, mid, clip);
+                        } else {
+                            let bw_edge = ceilf(bw_raster as f32 / self.raster_density as f32)
+                                .min(rf);
+                            let bw_du = (bw_edge * self.raster_density as f32) / dim as f32;
+                            if inner_right > inner_left {
+                                self.emit_clipped_tex_quad(
+                                    dl, tex, inner_left, qy0, inner_right - inner_left, bw_edge,
+                                    du, 0.0, 0.0, bw_du, color, clip,
+                                );
+                                self.emit_clipped_tex_quad(
+                                    dl, tex, inner_left, qy1 - bw_edge, inner_right - inner_left, bw_edge,
+                                    du, 2.0 * du - bw_du, 0.0, bw_du, color, clip,
+                                );
+                            }
+                            if inner_bottom > inner_top {
+                                self.emit_clipped_tex_quad(
+                                    dl, tex, qx0, inner_top, bw_edge, inner_bottom - inner_top,
+                                    0.0, du, bw_du, 0.0, color, clip,
+                                );
+                                self.emit_clipped_tex_quad(
+                                    dl, tex, qx1 - bw_edge, inner_top, bw_edge, inner_bottom - inner_top,
+                                    2.0 * du - bw_du, du, bw_du, 0.0, color, clip,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
         let ix0 = floorf(sx0).max(floorf(clip.x0)).max(0.0) as i32;
         let iy0 = floorf(sy0).max(floorf(clip.y0)).max(0.0) as i32;
         let ix1 = ceilf(sx1).min(ceilf(clip.x1)).min(self.screen.0) as i32;
@@ -2466,7 +2895,12 @@ impl<'a> Walker<'a> {
                 continue;
             };
 
-            let inner = if has_inner && pixel_interval_coverage(py, inner_sy0, inner_sy1) > 0 {
+            let inner_y_coverage = if has_inner {
+                pixel_interval_coverage(py, inner_sy0, inner_sy1)
+            } else {
+                0
+            };
+            let inner = if inner_y_coverage > 0 {
                 let inner_row_y = clampf(py as f32 + 0.5, inner_sy0, inner_sy1);
                 self.rounded_interval_at_row(
                     inner_sx0,
@@ -2496,6 +2930,27 @@ impl<'a> Walker<'a> {
                     ix1,
                     y_coverage,
                 );
+                if y_coverage > inner_y_coverage {
+                    let mid_x0 = inner_x0.max(outer_x0);
+                    let mid_x1 = inner_x1.min(outer_x1);
+                    if mid_x1 > mid_x0 {
+                        self.emit_fractional_span(
+                            dl,
+                            &fill,
+                            sx0,
+                            sy0,
+                            sx1,
+                            sy1,
+                            py,
+                            1,
+                            mid_x0,
+                            mid_x1,
+                            ix0,
+                            ix1,
+                            y_coverage - inner_y_coverage,
+                        );
+                    }
+                }
                 self.emit_fractional_span(
                     dl,
                     &fill,
@@ -2555,13 +3010,15 @@ impl<'a> Walker<'a> {
         // the exact span path below.
         if let Fill::Flat(color) = fill {
             let r_px = roundf(r).max(1.0) as u32;
-            // Bake discs only for small radii: UI corner radii recur and
-            // cache forever, but ANIMATED radii (a scaling rounded-full
-            // splash) mint a new radius every frame — baking those spiked a
-            // real-PSP frame to 118 ms and grew the texture list unboundedly.
-            // Large radii take the analytic span path below instead.
-            const DISC_MAX_R: u32 = 32;
-            if r_px <= DISC_MAX_R {
+            // Bake discs for small radii at density 1 (PSP memory/frame budget),
+            // and up to the texture limit at high-DPI (bounded by MAX_DISC_ENTRIES
+            // LRU eviction so animated radii cannot grow textures unboundedly).
+            let disc_max_r = if self.raster_density > 1 {
+                spec::TEX_MAX_DIM / (2 * self.raster_density)
+            } else {
+                32
+            };
+            if r_px <= disc_max_r {
                 if let Some((tex, dim)) = disc_texture(
                     self.discs,
                     self.textures,
